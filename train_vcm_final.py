@@ -91,6 +91,8 @@ def cleanup():
 
 QP_OFFSETS = (0, 8, 0, 4, 0, 4, 0, 4)
 DISTORTION_WEIGHTS = (0.5, 1.2, 0.5, 0.9)
+METRIC_KEYS = ('loss', 'bpp', 'feature_mse', 'weighted_feature_mse',
+               'lambda_distortion', 'psnr')
 
 
 def lambda_for_qp(qp, args):
@@ -278,6 +280,8 @@ class VCMSystem(nn.Module):
         loss_terms = []
         rate_terms = []
         feat_terms = []
+        weighted_feat_terms = []
+        lambda_distortion_terms = []
         psnr_terms = []
 
         T = p_yuv.shape[1]
@@ -293,15 +297,21 @@ class VCMSystem(nn.Module):
             mse_rgb = F.mse_loss(x_hat_rgb.float(), p_rgb[:, t].float(), reduction='mean')
             psnr = -10.0 * torch.log10(mse_rgb.clamp_min(1e-12))
             distortion_weight = self.DISTORTION_WEIGHTS[t % len(self.DISTORTION_WEIGHTS)]
-            loss_terms.append(rate + float(lambda_machine) * distortion_weight * feat_loss)
+            weighted_feat = distortion_weight * feat_loss
+            lambda_distortion = float(lambda_machine) * weighted_feat
+            loss_terms.append(rate + lambda_distortion)
             rate_terms.append(rate)
             feat_terms.append(feat_loss)
+            weighted_feat_terms.append(weighted_feat)
+            lambda_distortion_terms.append(lambda_distortion)
             psnr_terms.append(psnr)
 
         return {
             'loss': torch.stack(loss_terms).mean(),
             'bpp': torch.stack(rate_terms).mean(),
             'feature_mse': torch.stack(feat_terms).mean(),
+            'weighted_feature_mse': torch.stack(weighted_feat_terms).mean(),
+            'lambda_distortion': torch.stack(lambda_distortion_terms).mean(),
             'psnr': torch.stack(psnr_terms).mean(),
         }
 
@@ -329,17 +339,30 @@ def intra_reconstruct(i_net, x_yuv, qp):
     return i_net.dec(y_hat, curr_q_dec).clamp(0.0, 1.0)
 
 
+def empty_metric_sums():
+    return {key: 0.0 for key in METRIC_KEYS}
+
+
+def accumulate_metrics(sums, output, batch_size):
+    for key in METRIC_KEYS:
+        sums[key] += float(output[key].detach().item()) * batch_size
+
+
 def reduce_metrics(sums, count, device):
-    vec = torch.tensor([sums['loss'], sums['bpp'], sums['feature_mse'], sums['psnr'], count],
+    vec = torch.tensor([sums[key] for key in METRIC_KEYS] + [count],
                        device=device, dtype=torch.float64)
     dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-    n = max(float(vec[4].item()), 1.0)
-    return {
-        'loss': float(vec[0].item()/n),
-        'bpp': float(vec[1].item()/n),
-        'feature_mse': float(vec[2].item()/n),
-        'psnr': float(vec[3].item()/n),
-    }
+    count_total = float(vec[-1].item())
+    if count_total == 0:
+        return {**{key: float('nan') for key in METRIC_KEYS},
+                'lambda_distortion_over_rate': float('nan'), 'sample_count': 0}
+    metrics = {key: float(vec[index].item() / count_total)
+               for index, key in enumerate(METRIC_KEYS)}
+    metrics['lambda_distortion_over_rate'] = (
+        metrics['lambda_distortion'] / max(metrics['bpp'], 1e-12)
+    )
+    metrics['sample_count'] = int(count_total)
+    return metrics
 
 
 def make_loaders(args, rank, world):
@@ -371,22 +394,47 @@ def prepare_batch(frames, device, i_net, teacher, base_qp, use_amp):
 
 
 @torch.no_grad()
-def validate(system, i_net, teacher, loader, device, args, fixed_qp=None):
+def validate(system, i_net, teacher, loader, device, args, fixed_qp):
     system.eval()
     freeze_bn(system.module.student_front)
-    sums = {'loss':0.0, 'bpp':0.0, 'feature_mse':0.0, 'psnr':0.0}
+    sums = empty_metric_sums()
     count = 0
-    val_qps = [int(x) for x in args.val_qps.split(',') if x.strip()]
-    for bi, frames in enumerate(loader):
-        qp = int(fixed_qp if fixed_qp is not None else val_qps[bi % len(val_qps)])
+    qp = int(fixed_qp)
+    for frames in loader:
         x0_hat, p_yuv, p_rgb, teacher_feats = prepare_batch(frames, device, i_net, teacher, qp, bool(args.amp))
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=bool(args.amp)):
             out = system(x0_hat, p_yuv, p_rgb, teacher_feats, qp, lambda_for_qp(qp, args))
         bs = frames.shape[0]
-        for k in sums:
-            sums[k] += float(out[k].detach().item()) * bs
+        accumulate_metrics(sums, out, bs)
         count += bs
     return reduce_metrics(sums, count, device)
+
+
+def validate_qp_grid(system, i_net, teacher, loader, device, args, qps):
+    """Run the complete validation loader once for every fixed base QP."""
+    by_qp = {}
+    for qp in qps:
+        metrics = validate(system, i_net, teacher, loader, device, args, fixed_qp=qp)
+        metrics['base_qp'] = qp
+        metrics['lambda'] = lambda_for_qp(qp, args)
+        metrics['validation_dataset_samples'] = len(loader.dataset)
+        metrics['distributed_padding_samples'] = metrics['sample_count'] - len(loader.dataset)
+        if metrics['sample_count'] < len(loader.dataset):
+            raise RuntimeError(f'Validation QP {qp} did not cover the complete validation dataset')
+        by_qp[str(qp)] = metrics
+        if is_main():
+            print(f'FULL VALIDATION QP {qp}: {json.dumps(metrics)}', flush=True)
+
+    macro = {
+        key: sum(by_qp[str(qp)][key] for qp in qps) / len(qps)
+        for key in METRIC_KEYS
+    }
+    macro['lambda_distortion_over_rate'] = (
+        macro['lambda_distortion'] / max(macro['bpp'], 1e-12)
+    )
+    macro['sample_count'] = sum(by_qp[str(qp)]['sample_count'] for qp in qps)
+    macro['samples_per_qp'] = {str(qp): by_qp[str(qp)]['sample_count'] for qp in qps}
+    return macro, by_qp
 
 
 def save_epoch_plot(history_path, output_path):
@@ -415,12 +463,63 @@ def save_epoch_plot(history_path, output_path):
     plt.close(figure)
 
 
+def save_qp_diagnostics(epoch_number, train_by_qp, val_by_qp, csv_path, plot_path):
+    qps = [int(qp) for qp in val_by_qp]
+    rows = []
+    for scope, values in (('train', train_by_qp), ('validation', val_by_qp)):
+        for qp in qps:
+            metrics = values[str(qp)]
+            rows.append({
+                'epoch': epoch_number,
+                'scope': scope,
+                'base_qp': qp,
+                'lambda': metrics.get('lambda'),
+                'sample_count': metrics['sample_count'],
+                'estimated_bpp_R': metrics['bpp'],
+                'feature_mse_D': metrics['feature_mse'],
+                'weighted_feature_mse_wD': metrics['weighted_feature_mse'],
+                'lambda_wD': metrics['lambda_distortion'],
+                'lambda_wD_over_R': metrics['lambda_distortion_over_rate'],
+                'total_loss': metrics['loss'],
+            })
+    exists = csv_path.exists() and csv_path.stat().st_size > 0
+    with open(csv_path, 'a', newline='', encoding='utf-8') as file:
+        writer = csv.DictWriter(file, fieldnames=rows[0].keys())
+        if not exists:
+            writer.writeheader()
+        writer.writerows(rows)
+
+    figure, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    for scope, values, style in (
+        ('Train', train_by_qp, 'o--'),
+        ('Validation', val_by_qp, 's-'),
+    ):
+        axes[0].plot(qps, [values[str(qp)]['bpp'] for qp in qps], style,
+                     label=f'{scope} R')
+        axes[0].plot(qps, [values[str(qp)]['lambda_distortion'] for qp in qps], style,
+                     label=f'{scope} lambda*wD')
+        axes[1].plot(qps, [values[str(qp)]['lambda_distortion_over_rate'] for qp in qps],
+                     style, label=scope)
+    axes[0].set(xlabel='Base QP', ylabel='Value', title='Rate and task term')
+    axes[1].set(xlabel='Base QP', ylabel='lambda*wD / R', title='Loss balance')
+    for axis in axes:
+        axis.grid(alpha=0.3)
+        axis.legend()
+    figure.suptitle(f'Fixed-QP diagnostics — epoch {epoch_number}')
+    figure.tight_layout()
+    figure.savefig(plot_path, dpi=180, bbox_inches='tight')
+    plt.close(figure)
+
+
 def main():
     args = parse_args()
     if not 0 <= args.qp_min < args.qp_max <= 63:
         raise ValueError('QP range must satisfy 0 <= qp_min < qp_max <= 63')
     if not 0 < args.lambda_min < args.lambda_max:
         raise ValueError('Lambda range must satisfy 0 < lambda_min < lambda_max')
+    val_qps = list(dict.fromkeys(int(x) for x in args.val_qps.split(',') if x.strip()))
+    if not val_qps or any(qp < args.qp_min or qp > args.qp_max for qp in val_qps):
+        raise ValueError('val_qps must contain QPs inside the configured training range')
     rank, world, local_rank, device = setup_ddp(args.seed)
 
     sys.path.insert(0, args.dcvc_rt)
@@ -493,6 +592,20 @@ def main():
             start_epoch = int(resume_obj.get('epoch', -1)) + 1
             best_val = float(resume_obj.get('best_val', best_val))
             bad_epochs = int(resume_obj.get('bad_epochs', 0))
+            expected_protocol = {
+                'type': 'full_validation_set_per_fixed_qp',
+                'qps': val_qps,
+                'configured_max_samples_per_qp': args.max_val_samples,
+            }
+            saved_protocol = resume_obj.get('validation_protocol', {})
+            protocol_matches = all(
+                saved_protocol.get(key) == value for key, value in expected_protocol.items()
+            )
+            if not protocol_matches:
+                best_val = float('inf')
+                bad_epochs = 0
+                if is_main():
+                    print('RESET BEST VAL: validation protocol changed to full fixed-QP passes', flush=True)
 
     system_raw = VCMSystem(p_net, student).to(device)
     system = DDP(system_raw, device_ids=[local_rank], output_device=local_rank,
@@ -516,6 +629,10 @@ def main():
             'effective_train_sequences_per_full_epoch': (
                 len(train_loader) * args.batch_per_gpu * world
             ),
+            'validation_sequences': len(val_ds),
+            'validation_fixed_qps': val_qps,
+            'validation_passes_per_epoch': len(val_qps),
+            'validation_sequence_evaluations_per_epoch': len(val_ds) * len(val_qps),
             'note': (
                 'max_train_samples=0 means all lines in the attached sep_trainlist.txt; '
                 'it does not imply a particular official Vimeo-90K split size.'
@@ -558,6 +675,7 @@ def main():
 
     history_path = out_dir/'history.jsonl'
     history_csv_path = out_dir/'history.csv'
+    qp_diagnostics_csv_path = out_dir/'qp_diagnostics.csv'
     epoch_metrics_dir = out_dir/'epoch_metrics'
     epoch_plots_dir = out_dir/'epoch_plots'
 
@@ -572,6 +690,8 @@ def main():
             history_path.write_text('', encoding='utf-8')
             if history_csv_path.exists():
                 history_csv_path.unlink()
+            if qp_diagnostics_csv_path.exists():
+                qp_diagnostics_csv_path.unlink()
             for p in epoch_metrics_dir.glob('epoch_*.json'):
                 p.unlink()
 
@@ -582,11 +702,14 @@ def main():
         train_sampler.set_epoch(epoch)
         system.train()
         freeze_bn(system.module.student_front)
-        sums = {'loss':0.0, 'bpp':0.0, 'feature_mse':0.0, 'psnr':0.0}
+        sums = empty_metric_sums()
+        train_qp_sums = {qp: empty_metric_sums() for qp in val_qps}
+        train_qp_counts = {qp: 0 for qp in val_qps}
         count = 0
         epoch_steps = 0
         epoch_optimizer_steps = 0
         epoch_start_time = time.time()
+        should_stop = False
 
         for it, frames in enumerate(train_loader):
             base_qp = synchronized_random_qp(args, device)
@@ -615,8 +738,10 @@ def main():
                 epoch_optimizer_steps += 1
 
             bs = frames.shape[0]
-            for k in sums:
-                sums[k] += float(out[k].detach().item()) * bs
+            accumulate_metrics(sums, out, bs)
+            if base_qp in train_qp_sums:
+                accumulate_metrics(train_qp_sums[base_qp], out, bs)
+                train_qp_counts[base_qp] += bs
             count += bs
             global_step += 1
             epoch_steps += 1
@@ -631,7 +756,16 @@ def main():
                 break
 
         train_m = reduce_metrics(sums, count, device)
-        val_m = validate(system, i_net, teacher, val_loader, device, args)
+        train_by_qp = {}
+        for qp in val_qps:
+            train_by_qp[str(qp)] = reduce_metrics(
+                train_qp_sums[qp], train_qp_counts[qp], device
+            )
+            train_by_qp[str(qp)]['base_qp'] = qp
+            train_by_qp[str(qp)]['lambda'] = lambda_for_qp(qp, args)
+        val_m, val_by_qp = validate_qp_grid(
+            system, i_net, teacher, val_loader, device, args, val_qps
+        )
 
         epoch_complete = (epoch_steps == len(train_loader))
         epoch_elapsed = time.time() - epoch_start_time
@@ -671,6 +805,14 @@ def main():
                 'early_stopped': should_stop,
                 'train': train_m,
                 'val': val_m,
+                'train_by_qp': train_by_qp,
+                'val_by_qp': val_by_qp,
+                'validation_protocol': {
+                    'type': 'full_validation_set_per_fixed_qp',
+                    'qps': val_qps,
+                    'configured_max_samples_per_qp': args.max_val_samples,
+                    'actual_dataset_samples_per_qp': len(val_ds),
+                },
             }
 
             with open(history_path, 'a', encoding='utf-8') as f:
@@ -715,20 +857,38 @@ def main():
             epoch_json.write_text(json.dumps(rec, indent=2), encoding='utf-8')
             epoch_plot = epoch_plots_dir / f'epoch_{epoch + 1:02d}_loss_bpp_feature_mse.png'
             save_epoch_plot(history_path, epoch_plot)
+            qp_plot = epoch_plots_dir / f'epoch_{epoch + 1:02d}_fixed_qp_diagnostics.png'
+            save_qp_diagnostics(
+                epoch + 1, train_by_qp, val_by_qp,
+                qp_diagnostics_csv_path, qp_plot,
+            )
 
             if experiment is not None:
                 experiment.log_metrics({
                     'train/loss': train_m['loss'],
                     'train/bpp': train_m['bpp'],
                     'train/feature_mse': train_m['feature_mse'],
+                    'train/lambda_distortion': train_m['lambda_distortion'],
+                    'train/lambda_distortion_over_rate': train_m['lambda_distortion_over_rate'],
                     'train/psnr': train_m['psnr'],
                     'val/loss': val_m['loss'],
                     'val/bpp': val_m['bpp'],
                     'val/feature_mse': val_m['feature_mse'],
+                    'val/lambda_distortion': val_m['lambda_distortion'],
+                    'val/lambda_distortion_over_rate': val_m['lambda_distortion_over_rate'],
                     'val/psnr': val_m['psnr'],
                     'early_stopping/best_val_loss': best_val,
                     'early_stopping/bad_epochs': bad_epochs,
                 }, step=epoch + 1)
+                for qp in val_qps:
+                    for scope, values in (('train_qp', train_by_qp), ('val_qp', val_by_qp)):
+                        metrics = values[str(qp)]
+                        experiment.log_metrics({
+                            f'{scope}/{qp}/bpp': metrics['bpp'],
+                            f'{scope}/{qp}/feature_mse': metrics['feature_mse'],
+                            f'{scope}/{qp}/lambda_distortion': metrics['lambda_distortion'],
+                            f'{scope}/{qp}/lambda_distortion_over_rate': metrics['lambda_distortion_over_rate'],
+                        }, step=epoch + 1)
                 experiment.log_image(
                     image_data=str(epoch_plot),
                     name='training_curves.png',
@@ -738,6 +898,7 @@ def main():
             print('EPOCH SUMMARY:', json.dumps(rec), flush=True)
             print('SAVED EPOCH METRICS:', epoch_json, flush=True)
             print('SAVED EPOCH PLOT:', epoch_plot, flush=True)
+            print('SAVED FIXED-QP DIAGNOSTICS:', qp_plot, flush=True)
 
             core = system.module
             obj = {
@@ -752,7 +913,7 @@ def main():
                 'best_val': best_val,
                 'bad_epochs': bad_epochs,
                 'early_stopped': should_stop,
-                'schema_version': 7,
+                'schema_version': 8,
                 'lambda_task': None,
                 'trainable_components': ['dcvc_rt_dmc', 'yolo_cloned_frontend'],
                 'frozen_components': ['dmci', 'yolo_teacher', 'yolo_backend'],
@@ -769,6 +930,12 @@ def main():
                 'qp_sampling': ['uniform', args.qp_min, args.qp_max],
                 'qp_offsets': list(QP_OFFSETS),
                 'distortion_weights': list(DISTORTION_WEIGHTS),
+                'validation_protocol': {
+                    'type': 'full_validation_set_per_fixed_qp',
+                    'qps': val_qps,
+                    'configured_max_samples_per_qp': args.max_val_samples,
+                    'actual_dataset_samples_per_qp': len(val_ds),
+                },
                 'args': vars(args),
             }
             torch.save(obj, out_dir/'last.pth.tar')

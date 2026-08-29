@@ -64,7 +64,8 @@ smoke = [
     '--image_ckpt', str(IMAGE_CKPT), '--video_ckpt', str(VIDEO_CKPT),
     '--yolo_repo', str(YOLO_REPO), '--yolo_weights', str(YOLO_WEIGHTS),
     '--output_dir', '/kaggle/working/u_final_smoke',
-    '--epochs', '1', '--max_train_samples', '16', '--max_steps', '2',
+    '--epochs', '1', '--max_train_samples', '16', '--max_val_samples', '8',
+    '--max_steps', '2',
 ]
 subprocess.run(smoke, check=True)
 ```
@@ -88,6 +89,7 @@ command = [
     '--p_frames', '6', '--crop_size', '256',
     '--batch_per_gpu', '2', '--grad_accum', '1',
     '--lr_video', '1e-6', '--lr_yolo', '1e-6',
+    '--max_val_samples', '100',
     '--val_qps', '0,21,42,63',
     '--comet', '1', '--comet_project', 'dcvc-rt-vcm-uniform-1-64-30epoch',
 ]
@@ -98,7 +100,8 @@ subprocess.run(command, check=True)
 ```
 
 The training QP is sampled uniformly by rank 0 and broadcast to both GPUs.
-Validation rotates over the fixed QP list and still runs every epoch. Setting
+Every epoch validates all 100 held-out samples separately at each fixed QP,
+so `0,21,42,63` means four complete passes (400 sequence evaluations). Setting
 `early_stopping_patience=0` disables early stopping, so a complete run reaches
 exactly 30 epochs.
 
@@ -115,5 +118,6 @@ print(archive)
 ```
 
 Keep `last.pth.tar`, `best.pth.tar`, `history.csv`, `history.jsonl`,
+`qp_diagnostics.csv`,
 `epoch_metrics/`, and `epoch_plots/`. `best.pth.tar` is proxy-best by validation
 loss; run actual-bitstream validation before calling it the final RD checkpoint.

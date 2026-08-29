@@ -113,8 +113,13 @@ torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
   --batch_per_gpu 2 --grad_accum 1 \
   --lr_video 1e-6 --lr_yolo 1e-6 \
   --early_stopping_patience 0 \
+  --max_val_samples 100 \
   --val_qps 0,21,42,63
 ```
+
+Every epoch runs the complete 100-sample validation subset independently at
+each of the four fixed QPs (400 sequence evaluations). Per-QP `R`, feature
+distortion, `lambda*wD`, and `lambda*wD/R` are saved in `qp_diagnostics.csv`.
 
 Optional Comet logging:
 

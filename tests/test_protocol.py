@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     import torch
@@ -21,7 +23,7 @@ from src.models.entropy_models import BitEstimator, GaussianEncoder
 from src.utils.evaluation_protocol import state_dict_sha256
 from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
 from src.utils.vcm_bitstream import VCMSequenceReader, VCMSequenceWriter
-from train_vcm_final import QP_OFFSETS, lambda_for_qp
+from train_vcm_final import METRIC_KEYS, QP_OFFSETS, lambda_for_qp, validate_qp_grid
 
 
 class ProtocolTests(unittest.TestCase):
@@ -47,6 +49,24 @@ class ProtocolTests(unittest.TestCase):
         args = Namespace(qp_min=0, qp_max=63, lambda_min=1.0, lambda_max=64.0)
         for qp, expected in ((0, 1.0), (21, 4.0), (42, 16.0), (63, 64.0)):
             self.assertAlmostEqual(lambda_for_qp(qp, args), expected)
+
+    @patch('train_vcm_final.is_main', return_value=False)
+    @patch('train_vcm_final.validate')
+    def test_fixed_qp_validation_runs_full_loader_four_times(self, validate, _is_main):
+        validate.return_value = {
+            **{key: 1.0 for key in METRIC_KEYS},
+            'lambda_distortion_over_rate': 1.0,
+            'sample_count': 100,
+        }
+        args = Namespace(qp_min=0, qp_max=63, lambda_min=1.0, lambda_max=64.0)
+        loader = SimpleNamespace(dataset=range(100))
+        qps = [0, 21, 42, 63]
+        macro, by_qp = validate_qp_grid(None, None, None, loader, None, args, qps)
+
+        self.assertEqual([call.kwargs['fixed_qp'] for call in validate.call_args_list], qps)
+        self.assertEqual(set(by_qp), {'0', '21', '42', '63'})
+        self.assertEqual(macro['sample_count'], 400)
+        self.assertTrue(all(row['validation_dataset_samples'] == 100 for row in by_qp.values()))
 
     def test_evaluator_loads_trainer_checkpoint_schema(self):
         model = torch.nn.Linear(2, 1)
