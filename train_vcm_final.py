@@ -1,1591 +1,802 @@
-"""Train the video component of the proposed DCVC-RT VCM system.
-
-Protocol
---------
-* RGB source frames are converted to full-range BT.709 YCbCr 4:4:4 for DMCI/DMC.
-* Frozen pretrained DMCI reconstructs frame 0; it is never optimized.
-* DMC codes frames 1..T and is optimized with ``R + lambda_feature * D_feature``.
-* ``D_feature`` matches YOLOv5 Detect-input task-pyramid layers 17/20/23,
-  inspired by TransTIC's multi-level FPN feature distortion.
-* Only cloned YOLOv5 layers 0..4 are trainable; layers 5..23 are the frozen
-  pretrained task back end.
-* Base QP is sampled uniformly from integers [0, 63]. Lambda is interpolated
-  log-linearly, and evaluation uses the fixed points 0, 21, 42, 63.
-* Launch with ``torchrun`` for DistributedDataParallel training.
-"""
-
-from __future__ import annotations
-
+#!/usr/bin/env python3
 import argparse
+import contextlib
+import copy
 import csv
-import hashlib
 import json
 import math
 import os
 import random
-import re
-import shutil
-import subprocess
+import sys
 import time
-from contextlib import nullcontext
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-# DCVC-RT's optional fused CUDA extension is inference-only and contains
-# parameter fusion that is not an autograd implementation. Force the pure
-# PyTorch path before importing any codec module.
-os.environ["DCVC_FORCE_TORCH"] = "1"
-
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from PIL import Image
 import torch
 import torch.distributed as dist
-from torch import nn, optim
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, DistributedSampler
-from tqdm import tqdm
-
-from src.models.image_model import DMCI
-from src.models.vcm_loss import VCMLoss
-from src.models.vcm_system import QP_OFFSETS, VideoVCMSystem
-from src.models.video_model import DMC
-from src.models.yolov5_extractor import (
-    DEFAULT_CLONED_FRONTEND_LAST_LAYER,
-    DEFAULT_FEATURE_LAYER_INDICES,
-    ddp_find_unused_parameters,
-    install_cloned_frontend,
-    load_yolov5,
-)
-from src.utils.dataset import VideoSequenceDataset
-from src.utils.detection_map import DetectionMAP
+from torch.utils.data import Dataset, DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 
-DEFAULT_VALIDATION_QPS = (0, 21, 42, 63)
-DEFAULT_CURRICULUM_FRAMES = (3, 5, 7)
-DEFAULT_CURRICULUM_START_EPOCHS = (1, 3, 6)
-FIXED_METRICS = (
-    "total_loss",
-    "estimated_bpp",
-    "feature_mse",
-    "weighted_feature_mse",
-    "lambda_rd",
-    "lambda_feature",
-    "distortion_weight",
-    "rgb_mse",
-    "rgb_psnr",
-    "y_mse",
-    "chroma_mse",
-    "base_qp",
-    "coding_qp",
-)
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--dcvc_rt', default=str(Path(__file__).resolve().parent))
+    p.add_argument('--yolo_repo', required=True)
+    p.add_argument('--yolo_weights', required=True)
+    p.add_argument('--vimeo_root', required=True)
+    p.add_argument('--image_ckpt', required=True)
+    p.add_argument('--video_ckpt', required=True)
+    p.add_argument('--output_dir', required=True)
+    p.add_argument('--lambda_min', type=float, default=1.0)
+    p.add_argument('--lambda_max', type=float, default=64.0)
+    p.add_argument('--epochs', type=int, default=30)
+    p.add_argument('--early_stopping_patience', type=int, default=0)
+    p.add_argument('--early_stopping_min_delta', type=float, default=1e-4)
+    p.add_argument('--lr_video', type=float, default=1e-6)
+    p.add_argument('--lr_yolo', type=float, default=1e-6)
+    p.add_argument('--weight_decay', type=float, default=0.0)
+    p.add_argument('--crop_size', type=int, default=256)
+    p.add_argument('--p_frames', type=int, default=6)
+    p.add_argument('--batch_per_gpu', type=int, default=2)
+    p.add_argument('--grad_accum', type=int, default=1)
+    p.add_argument('--num_workers', type=int, default=2)
+    p.add_argument('--qp_min', type=int, default=0)
+    p.add_argument('--qp_max', type=int, default=63)
+    p.add_argument('--grad_clip', type=float, default=1.0)
+    p.add_argument('--amp', type=int, default=1)
+    p.add_argument('--seed', type=int, default=1234)
+    p.add_argument('--max_train_samples', type=int, default=0)
+    p.add_argument('--max_val_samples', type=int, default=100)
+    p.add_argument('--max_steps', type=int, default=0)
+    p.add_argument('--val_qps', type=str, default='0,21,42,63')
+    p.add_argument('--eval_qps', type=str, default='0,8,16,24,32,40,48,56,63')
+    p.add_argument('--resume', type=str, default='')
+    p.add_argument('--model_ckpt', type=str, default='')
+    p.add_argument('--eval_only', type=int, default=0)
+    p.add_argument('--eval_baseline', type=int, default=0)
+    p.add_argument('--comet', type=int, default=0)
+    p.add_argument('--comet_project', default='dcvc-rt-vcm')
+    return p.parse_args()
 
 
-@dataclass(frozen=True)
-class DistributedContext:
-    rank: int
-    local_rank: int
-    world_size: int
-    device: torch.device
-    enabled: bool
-
-    @property
-    def is_main(self) -> bool:
-        return self.rank == 0
-
-
-@dataclass(frozen=True)
-class TrainingSchedule:
-    name: str
-    num_frames: int
+def setup_ddp(seed):
+    dist.init_process_group('nccl')
+    rank = dist.get_rank()
+    world = dist.get_world_size()
+    local_rank = int(os.environ['LOCAL_RANK'])
+    torch.cuda.set_device(local_rank)
+    device = torch.device('cuda', local_rank)
+    random.seed(seed + rank)
+    np.random.seed(seed + rank)
+    torch.manual_seed(seed + rank)
+    torch.cuda.manual_seed_all(seed + rank)
+    return rank, world, local_rank, device
 
 
-@dataclass(frozen=True)
-class RestoredState:
-    start_epoch: int = 1
-    best_proxy_score: float = float("inf")
-    best_map5095: float = float("-inf")
-    optimizer_steps: int = 0
-    epoch_history: tuple[dict[str, Any], ...] = ()
+def is_main():
+    return dist.get_rank() == 0
 
 
-@dataclass(frozen=True)
-class ValidationResult:
-    mean: dict[str, float]
-    by_qp: dict[int, dict[str, float]]
-    proxy_score: float
-    map50: float | None = None
-    map5095: float | None = None
+def cleanup():
+    dist.barrier()
+    dist.destroy_process_group()
 
 
-def get_schedule(stage: str) -> TrainingSchedule:
-    frame_counts = {"vimeo7": 7, "reds8": 8}
-    if stage not in frame_counts:
-        raise ValueError(f"Unknown training stage: {stage}")
-    return TrainingSchedule(stage, frame_counts[stage])
+QP_OFFSETS = (0, 8, 0, 4, 0, 4, 0, 4)
+DISTORTION_WEIGHTS = (0.5, 1.2, 0.5, 0.9)
 
 
-def get_epoch_num_frames(args: argparse.Namespace, epoch: int) -> int:
-    schedule = get_schedule(args.training_stage)
-    if schedule.name != "vimeo7":
-        return schedule.num_frames
-    counts = tuple(args.vimeo_curriculum_frames)
-    starts = tuple(args.vimeo_curriculum_start_epochs)
-    if len(counts) != len(starts) or not counts:
-        raise ValueError("Vimeo curriculum frame/start lists must be non-empty and equal length")
-    if starts[0] != 1 or any(a >= b for a, b in zip(starts, starts[1:])):
-        raise ValueError("Vimeo curriculum starts must begin at 1 and strictly increase")
-    if any(a >= b for a, b in zip(counts, counts[1:])):
-        raise ValueError("Vimeo curriculum frame counts must strictly increase")
-    if counts[0] < 2 or counts[-1] != schedule.num_frames:
-        raise ValueError(f"Vimeo curriculum must end at {schedule.num_frames} frames")
-    active = counts[0]
-    for start, count in zip(starts, counts, strict=True):
-        if epoch < start:
-            break
-        active = count
-    return active
+def lambda_for_qp(qp, args):
+    if not args.qp_min <= qp <= args.qp_max:
+        raise ValueError(f'QP {qp} is outside [{args.qp_min}, {args.qp_max}]')
+    position = (qp - args.qp_min) / (args.qp_max - args.qp_min)
+    return args.lambda_min * (args.lambda_max / args.lambda_min) ** position
 
 
-def interpolate_lambda(
-    base_qp: int,
-    lambda_min: float,
-    lambda_max: float,
-    lambda_scale: float = 1.0,
-) -> float:
-    """Log-linearly interpolate a feature-distortion multiplier."""
-    if not 0 <= int(base_qp) <= 63:
-        raise ValueError("base_qp must be in [0, 63]")
-    if not 0 < lambda_min <= lambda_max or lambda_scale <= 0:
-        raise ValueError("lambda range and lambda_scale must be positive")
-    position = int(base_qp) / 63.0
-    base = math.exp(
-        math.log(lambda_min)
-        + position * (math.log(lambda_max) - math.log(lambda_min))
-    )
-    return float(lambda_scale * base)
+def synchronized_random_qp(args, device):
+    qp = random.randint(args.qp_min, args.qp_max) if is_main() else 0
+    value = torch.tensor(qp, device=device)
+    dist.broadcast(value, 0)
+    return int(value.item())
 
 
-def init_distributed() -> DistributedContext:
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    enabled = world_size > 1
-    if torch.cuda.is_available():
-        torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
-        backend = "nccl"
-    else:
-        device = torch.device("cpu")
-        backend = "gloo"
-    if enabled:
-        dist.init_process_group(backend=backend, init_method="env://")
-    return DistributedContext(rank, local_rank, world_size, device, enabled)
-
-
-def cleanup_distributed(context: DistributedContext) -> None:
-    if context.enabled and dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def seed_everything(seed: int, rank: int, deterministic: bool) -> None:
-    process_seed = int(seed) + int(rank)
-    random.seed(process_seed)
-    torch.manual_seed(process_seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(process_seed)
-        torch.backends.cudnn.benchmark = not deterministic
-        torch.backends.cudnn.deterministic = deterministic
-    if deterministic:
-        torch.use_deterministic_algorithms(True, warn_only=True)
-
-
-def sha256_file(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return f"sha256:{digest.hexdigest()}"
-
-
-def git_revision() -> str | None:
-    completed = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
-    return completed.stdout.strip() or None
-
-
-def checkpoint_state(path: str | Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    metadata = checkpoint if isinstance(checkpoint, dict) else {}
-    if isinstance(checkpoint, dict):
-        state = checkpoint.get(
-            "dmc_state_dict",
-            checkpoint.get("model_state_dict", checkpoint.get("state_dict", checkpoint)),
-        )
-    else:
-        state = checkpoint
-    if not isinstance(state, dict):
-        raise ValueError(f"Could not find a model state dictionary in {path}")
-    normalized = {key.removeprefix("module."): value for key, value in state.items()}
-    return normalized, metadata
-
-
-def load_image_weights(model: DMCI, path: str | Path) -> None:
-    state, _ = checkpoint_state(path)
-    model.load_state_dict(state, strict=True)
-    model.eval()
-    for parameter in model.parameters():
-        parameter.requires_grad_(False)
-
-
-def load_video_initialization(system: VideoVCMSystem, path: str | Path) -> None:
-    state, metadata = checkpoint_state(path)
-    system.dmc.load_state_dict(state, strict=True)
-    cloned_state = metadata.get("cloned_frontend_state_dict")
-    if cloned_state is not None:
-        expected_state = system.objective.cloned_frontend_state_dict()
-        compatible_state = {
-            key: value
-            for key, value in cloned_state.items()
-            if key in expected_state and value.shape == expected_state[key].shape
-        }
-        missing = sorted(set(expected_state) - set(compatible_state))
-        if missing:
-            print(
-                "Video initialization contains an incompatible cloned front end; "
-                "DMC weights were loaded and clone layers 0..4 remain initialized "
-                "from the frozen YOLO teacher."
+class VimeoSeptuplet(Dataset):
+    def __init__(self, root, split='train', crop=256, p_frames=6, max_samples=0):
+        self.root = Path(root)
+        self.seq_root = self.root / 'sequences'
+        split_file = self.root / ('sep_trainlist.txt' if split == 'train' else 'sep_testlist.txt')
+        if not split_file.exists():
+            raise FileNotFoundError(
+                f'Missing required split file: {split_file}. '
+                'Validation must not silently fall back to the training list.'
             )
+        self.items = [x.strip() for x in split_file.read_text().splitlines() if x.strip()]
+        if max_samples and max_samples > 0:
+            self.items = self.items[:max_samples]
+        self.train = split == 'train'
+        self.crop = crop
+        self.num_frames = 1 + p_frames
+        assert self.num_frames <= 7
+
+    def __len__(self):
+        return len(self.items)
+
+    @staticmethod
+    def load_rgb(path):
+        with Image.open(path) as im:
+            arr = np.asarray(im.convert('RGB'), dtype=np.uint8).copy()
+        return torch.from_numpy(arr).permute(2, 0, 1).float().div_(255.0)
+
+    def __getitem__(self, idx):
+        d = self.seq_root / self.items[idx]
+        frames = [self.load_rgb(d / f'im{i}.png') for i in range(1, self.num_frames + 1)]
+        _, H, W = frames[0].shape
+        c = self.crop
+        if H < c or W < c:
+            raise RuntimeError(f'Frame smaller than crop: {d} -> {H}x{W}, crop={c}')
+        if self.train:
+            top = random.randint(0, H - c)
+            left = random.randint(0, W - c)
+            flip = random.random() < 0.5
         else:
-            system.objective.load_cloned_frontend_state_dict(compatible_state)
-            ignored = len(cloned_state) - len(compatible_state)
-            if ignored:
-                print(
-                    "Migrated cloned YOLO layers 0..4 from a legacy checkpoint; "
-                    f"ignored {ignored} state entries from obsolete deeper layers."
-                )
+            top = (H - c) // 2
+            left = (W - c) // 2
+            flip = False
+        out = []
+        for x in frames:
+            x = x[:, top:top+c, left:left+c]
+            if flip:
+                x = torch.flip(x, dims=[2])
+            out.append(x)
+        return torch.stack(out, 0)  # [T,3,H,W]
 
 
-def make_loader(
-    args: argparse.Namespace,
-    context: DistributedContext,
-    root_dir: str,
-    list_file: str | Path | None,
-    training: bool,
-) -> tuple[DataLoader, DistributedSampler | None]:
-    dataset = VideoSequenceDataset(
-        root_dir,
-        list_file=list_file,
-        crop_size=args.crop_size,
-        num_frames=get_schedule(args.training_stage).num_frames,
-        training=training,
-        samples_per_sequence=(
-            args.samples_per_sequence
-            if training
-            else args.validation_samples_per_sequence
-        ),
-        crop_mode=args.crop_mode,
-        aware_crop_probability=args.aware_crop_probability,
-        return_targets=(not training and args.select_checkpoint_by_map),
+def load_yolo_front(yolo_repo, weights, device, n_layers=5):
+    sys.path.insert(0, str(yolo_repo))
+    # torch>=2.6 defaults to weights_only=True; YOLOv5 .pt stores a model object.
+    ckpt = torch.load(weights, map_location='cpu', weights_only=False)
+    core = ckpt.get('ema', None)
+    if core is None:
+        core = ckpt['model']
+    core = core.float().eval()
+    seq = core.model
+    teacher = nn.Sequential(*[copy.deepcopy(seq[i]) for i in range(n_layers)]).to(device).eval()
+    student = nn.Sequential(*[copy.deepcopy(seq[i]) for i in range(n_layers)]).to(device)
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    return teacher, student
+
+
+def freeze_bn(module):
+    for m in module.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.eval()
+            for p in m.parameters():
+                p.requires_grad_(False)
+
+
+def ste_round(x):
+    return x + (torch.round(x) - x).detach()
+
+
+def normal_cdf(x):
+    return 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
+
+
+def gaussian_bits(symbols, scales, mask):
+    # Match DCVC-RT GaussianEncoder coding range: scale_min=.11, scale_max=16.
+    with torch.autocast(device_type='cuda', enabled=False):
+        s = scales.float().clamp(0.11, 16.0)
+        y = symbols.float()
+        upper = normal_cdf((y + 0.5) / s)
+        lower = normal_cdf((y - 0.5) / s)
+        prob = (upper - lower).clamp_min(1e-9)
+        bits = -torch.log2(prob)
+        return bits * mask.float()
+
+
+def z_bits(model, z_hat, qp):
+    B = z_hat.shape[0]
+    idx = torch.full((B,), int(qp), dtype=torch.long, device=z_hat.device)
+    with torch.autocast(device_type='cuda', enabled=False):
+        z = z_hat.float()
+        upper = model.bit_estimator_z(z + 0.5, idx)
+        lower = model.bit_estimator_z(z - 0.5, idx)
+        prob = (upper - lower).clamp_min(1e-9)
+        return -torch.log2(prob)
+
+
+def masked_quant_train(y, scales, means, mask):
+    scales_hat = scales * mask
+    means_hat = means * mask
+    y_res = (y - means_hat) * mask
+    y_q = ste_round(y_res).clamp(-128.0, 127.0)
+    y_hat = y_q + means_hat
+    return y_q, y_hat, scales_hat
+
+
+class VCMSystem(nn.Module):
+    INDEX_MAP = [0, 1, 0, 2, 0, 2, 0, 2]
+    DISTORTION_WEIGHTS = DISTORTION_WEIGHTS
+
+    def __init__(self, p_net, student_front):
+        super().__init__()
+        self.p_net = p_net
+        self.student_front = student_front
+
+    def p_frame_forward(self, x, qp):
+        m = self.p_net
+        q_encoder = m.q_encoder[qp:qp+1]
+        q_decoder = m.q_decoder[qp:qp+1]
+        q_feature = m.q_feature[qp:qp+1]
+        q_recon = m.q_recon[qp:qp+1]
+
+        ref_feature = m.apply_feature_adaptor()
+        ctx, ctx_t = m.feature_extractor(ref_feature, q_feature)
+        y = m.encoder(x, ctx, q_encoder)
+
+        hyper_inp = m.pad_for_y(y)
+        z = m.hyper_encoder(hyper_inp)
+        z_hat = ste_round(z).clamp(-128.0, 127.0)
+
+        common_params = m.res_prior_param_decoder(z_hat, ctx_t)
+        y_scaled, q_dec, scales, means = m.separate_prior_for_video_encoding(common_params, y)
+        B, C, H_y, W_y = y_scaled.shape
+        mask0, mask1 = m.get_mask_2x(B, C, H_y, W_y, y_scaled.dtype, y_scaled.device)
+
+        yq0, yh0, s0 = masked_quant_train(y_scaled, scales, means, mask0)
+        cat_params = torch.cat((yh0, common_params), dim=1)
+        scales1, means1 = m.y_spatial_prior(cat_params).chunk(2, 1)
+        yq1, yh1, s1 = masked_quant_train(y_scaled, scales1, means1, mask1)
+
+        y_hat = (yh0 + yh1) * q_dec
+        x_hat, feature = m.get_recon_and_feature(y_hat, ctx, q_decoder, q_recon)
+
+        by0 = gaussian_bits(yq0, s0, mask0).flatten(1).sum(1)
+        by1 = gaussian_bits(yq1, s1, mask1).flatten(1).sum(1)
+        bz = z_bits(m, z_hat, qp).flatten(1).sum(1)
+        pixel_num = x.shape[-2] * x.shape[-1]
+        bpp = (by0 + by1 + bz) / pixel_num
+
+        # Keep temporal graph across P frames (BPTT over this short clip).
+        m.add_ref_frame(feature=feature, frame=x_hat)
+        return x_hat, bpp
+
+    def forward(self, x0_hat_yuv, p_yuv, p_rgb, teacher_feats, base_qp, lambda_machine):
+        m = self.p_net
+        m.clear_dpb()
+        m.set_curr_poc(0)
+        m.add_ref_frame(feature=None, frame=x0_hat_yuv)
+
+        loss_terms = []
+        rate_terms = []
+        feat_terms = []
+        psnr_terms = []
+
+        T = p_yuv.shape[1]
+        for t in range(T):
+            frame_idx = t + 1
+            fa_idx = self.INDEX_MAP[frame_idx % 8]
+            curr_qp = m.shift_qp(int(base_qp), fa_idx)
+            x_hat_yuv, bpp_vec = self.p_frame_forward(p_yuv[:, t], curr_qp)
+            x_hat_rgb = ycbcr2rgb(x_hat_yuv, clamp=True)
+            feat_hat = self.student_front(x_hat_rgb)
+            feat_loss = F.mse_loss(feat_hat.float(), teacher_feats[:, t].float(), reduction='mean')
+            rate = bpp_vec.mean()
+            mse_rgb = F.mse_loss(x_hat_rgb.float(), p_rgb[:, t].float(), reduction='mean')
+            psnr = -10.0 * torch.log10(mse_rgb.clamp_min(1e-12))
+            distortion_weight = self.DISTORTION_WEIGHTS[t % len(self.DISTORTION_WEIGHTS)]
+            loss_terms.append(rate + float(lambda_machine) * distortion_weight * feat_loss)
+            rate_terms.append(rate)
+            feat_terms.append(feat_loss)
+            psnr_terms.append(psnr)
+
+        return {
+            'loss': torch.stack(loss_terms).mean(),
+            'bpp': torch.stack(rate_terms).mean(),
+            'feature_mse': torch.stack(feat_terms).mean(),
+            'psnr': torch.stack(psnr_terms).mean(),
+        }
+
+
+def intra_reconstruct(i_net, x_yuv, qp):
+    # Frozen reconstruction-only path; no entropy-coder extension needed.
+    curr_q_enc = i_net.q_scale_enc[qp:qp+1]
+    curr_q_dec = i_net.q_scale_dec[qp:qp+1]
+    y = i_net.enc(x_yuv, curr_q_enc)
+    y_pad = i_net.pad_for_y(y)
+    z = i_net.hyper_enc(y_pad)
+    z_hat = torch.round(z).clamp(-128.0, 127.0)
+    params = i_net.hyper_dec(z_hat)
+    params = i_net.y_prior_fusion(params)
+    _, _, yH, yW = y.shape
+    params = params[:, :, :yH, :yW].contiguous()
+    *_, y_hat = i_net.compress_prior_4x(
+        y, params,
+        i_net.y_spatial_prior_reduction,
+        i_net.y_spatial_prior_adaptor_1,
+        i_net.y_spatial_prior_adaptor_2,
+        i_net.y_spatial_prior_adaptor_3,
+        i_net.y_spatial_prior,
     )
-    sampler = (
-        DistributedSampler(
-            dataset,
-            num_replicas=context.world_size,
-            rank=context.rank,
-            shuffle=True,
-            seed=args.seed,
-            drop_last=True,
-        )
-        if training and context.enabled
-        else None
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size_per_gpu,
-        shuffle=training and sampler is None,
-        sampler=sampler,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-        drop_last=training,
-        # Curriculum changes dataset.num_frames between epochs. Fresh workers
-        # are required so worker-side dataset copies observe that value.
-        persistent_workers=False,
-    )
-    return loader, sampler
+    return i_net.dec(y_hat, curr_q_dec).clamp(0.0, 1.0)
 
 
-def make_optimizer(system: VideoVCMSystem, args: argparse.Namespace) -> optim.AdamW:
-    groups: list[dict[str, Any]] = []
-    sources = (
-        ("dmc", system.dmc.named_parameters(), args.learning_rate),
-        (
-            "cloned_frontend",
-            system.objective.cloned_frontend_named_parameters(),
-            args.frontend_learning_rate,
-        ),
-    )
-    for source, named_parameters, learning_rate in sources:
-        decay: list[nn.Parameter] = []
-        no_decay: list[nn.Parameter] = []
-        for name, parameter in named_parameters:
-            if not parameter.requires_grad:
-                continue
-            leaf = name.rsplit(".", 1)[-1]
-            target = (
-                no_decay
-                if parameter.ndim <= 1 or leaf == "bias" or leaf.startswith("q_")
-                else decay
-            )
-            target.append(parameter)
-        if decay:
-            groups.append(
-                {
-                    "params": decay,
-                    "lr": learning_rate,
-                    "weight_decay": args.weight_decay,
-                    "source": source,
-                }
-            )
-        if no_decay:
-            groups.append(
-                {
-                    "params": no_decay,
-                    "lr": learning_rate,
-                    "weight_decay": 0.0,
-                    "source": source,
-                }
-            )
-    if not groups:
-        raise RuntimeError("No trainable DMC or cloned-front-end parameters")
-    return optim.AdamW(groups)
-
-
-def unwrap(model: VideoVCMSystem | DDP) -> VideoVCMSystem:
-    return model.module if isinstance(model, DDP) else model
-
-
-def global_boolean(value: bool, context: DistributedContext) -> bool:
-    flag = torch.tensor(int(value), device=context.device, dtype=torch.int32)
-    if context.enabled:
-        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    return bool(flag.item())
-
-
-def parameter_grad_norm(parameters) -> float:
-    squared = 0.0
-    for parameter in parameters:
-        if parameter.grad is not None:
-            squared += float(parameter.grad.detach().float().pow(2).sum())
-    return math.sqrt(squared)
-
-
-def combine_chunk_metrics(
-    chunks: list[tuple[int, dict[str, torch.Tensor]]],
-    seed_metrics: dict[str, torch.Tensor],
-) -> dict[str, torch.Tensor]:
-    frame_count = sum(length for length, _ in chunks)
-    combined = {
-        key: sum(length * metrics[key] for length, metrics in chunks) / frame_count
-        for key in chunks[0][1]
-    }
-    combined.update(seed_metrics)
-    return combined
-
-
-def train_gop(
-    model: VideoVCMSystem | DDP,
-    frames: torch.Tensor,
-    base_qp: int,
-    lambda_feature: float,
-    args: argparse.Namespace,
-    context: DistributedContext,
-    synchronize_last_chunk: bool,
-) -> tuple[bool, dict[str, torch.Tensor] | None]:
-    module = unwrap(model)
-    seed_metrics = module.prepare_gop(frames[:, 0], base_qp)
-    p_frame_count = frames.shape[1] - 1
-    chunk_size = p_frame_count if args.tbptt_steps <= 0 else args.tbptt_steps
-    chunks: list[tuple[int, dict[str, torch.Tensor]]] = []
-    for first in range(1, frames.shape[1], chunk_size):
-        last = min(first + chunk_size, frames.shape[1])
-        is_last_chunk = last == frames.shape[1]
-        should_sync = synchronize_last_chunk and is_last_chunk
-        sync_context = nullcontext() if should_sync or not isinstance(model, DDP) else model.no_sync()
-        with sync_context:
-            chunk_loss, chunk_metrics = model(
-                frames[:, first:last],
-                int(base_qp),
-                first,
-                float(lambda_feature),
-            )
-            finite_loss = global_boolean(bool(torch.isfinite(chunk_loss)), context)
-            if not finite_loss:
-                return False, None
-            weight = (last - first) / p_frame_count / args.accumulation_steps
-            (chunk_loss * weight).backward()
-        chunks.append((last - first, chunk_metrics))
-        if args.tbptt_steps > 0 and not is_last_chunk:
-            module.detach_dpb()
-    return True, combine_chunk_metrics(chunks, seed_metrics)
-
-
-def reduce_metrics(
-    metric_sums: dict[str, float],
-    count: int,
-    context: DistributedContext,
-) -> dict[str, float]:
-    if count <= 0:
-        raise RuntimeError("No valid batches were processed")
-    keys = tuple(sorted(metric_sums))
-    values = torch.tensor(
-        [metric_sums[key] for key in keys] + [float(count)],
-        device=context.device,
-        dtype=torch.float64,
-    )
-    if context.enabled:
-        dist.all_reduce(values, op=dist.ReduceOp.SUM)
-    total_count = float(values[-1].item())
-    return {key: float(values[index].item() / total_count) for index, key in enumerate(keys)}
-
-
-def aggregate_entries(entries: list[dict[str, torch.Tensor]]) -> dict[str, float]:
-    if not entries:
-        raise RuntimeError("No validation batches were processed")
+def reduce_metrics(sums, count, device):
+    vec = torch.tensor([sums['loss'], sums['bpp'], sums['feature_mse'], sums['psnr'], count],
+                       device=device, dtype=torch.float64)
+    dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    n = max(float(vec[4].item()), 1.0)
     return {
-        key: sum(float(entry[key]) for entry in entries) / len(entries)
-        for key in entries[0]
+        'loss': float(vec[0].item()/n),
+        'bpp': float(vec[1].item()/n),
+        'feature_mse': float(vec[2].item()/n),
+        'psnr': float(vec[3].item()/n),
     }
+
+
+def make_loaders(args, rank, world):
+    train_ds = VimeoSeptuplet(args.vimeo_root, 'train', args.crop_size, args.p_frames,
+                              args.max_train_samples)
+    val_ds = VimeoSeptuplet(args.vimeo_root, 'val', args.crop_size, args.p_frames,
+                            args.max_val_samples)
+    train_sampler = DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, drop_last=True)
+    val_sampler = DistributedSampler(val_ds, num_replicas=world, rank=rank, shuffle=False, drop_last=False)
+    common = dict(batch_size=args.batch_per_gpu, num_workers=args.num_workers,
+                  pin_memory=True, persistent_workers=args.num_workers > 0)
+    train_loader = DataLoader(train_ds, sampler=train_sampler, drop_last=True, **common)
+    val_loader = DataLoader(val_ds, sampler=val_sampler, drop_last=False, **common)
+    return train_loader, val_loader, train_sampler, train_ds, val_ds
+
+
+def prepare_batch(frames, device, i_net, teacher, base_qp, use_amp):
+    frames = frames.to(device, non_blocking=True)  # [B,1+T,3,H,W] RGB
+    x0_rgb = frames[:, 0]
+    p_rgb = frames[:, 1:]
+    with torch.no_grad():
+        x0_yuv = rgb2ycbcr(x0_rgb)
+        p_yuv = torch.stack([rgb2ycbcr(p_rgb[:, t]) for t in range(p_rgb.shape[1])], dim=1)
+        with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
+            x0_hat = intra_reconstruct(i_net, x0_yuv, int(base_qp))
+            feats = [teacher(p_rgb[:, t]) for t in range(p_rgb.shape[1])]
+        teacher_feats = torch.stack(feats, dim=1)
+    return x0_hat, p_yuv, p_rgb, teacher_feats
 
 
 @torch.no_grad()
-def _as_yolo_image(tensor: torch.Tensor):
-    return tensor.detach().clamp(0, 1).permute(1, 2, 0).mul(255).byte().cpu().numpy()
-
-
-def validate(
-    system: VideoVCMSystem,
-    loader: DataLoader,
-    args: argparse.Namespace,
-    device: torch.device,
-    map_detector=None,
-) -> ValidationResult:
+def validate(system, i_net, teacher, loader, device, args, fixed_qp=None):
     system.eval()
-    full_frames = get_schedule(args.training_stage).num_frames
-    loader.dataset.set_num_frames(full_frames)
-    entries_by_qp: dict[int, list[dict[str, torch.Tensor]]] = {
-        qp: [] for qp in args.validation_qps
-    }
-    map_evaluators = (
-        {qp: DetectionMAP() for qp in args.validation_qps}
-        if map_detector is not None
-        else None
-    )
-    next_image_id = {qp: 0 for qp in args.validation_qps}
-    for batch_index, batch in enumerate(loader):
-        if args.max_validation_batches is not None and batch_index >= args.max_validation_batches:
-            break
-        if isinstance(batch, dict):
-            frames = batch["frames"].to(device, non_blocking=True)
-            targets = batch["targets"]
-            has_annotations = bool(batch["has_annotations"].all())
-        else:
-            frames = batch.to(device, non_blocking=True)
-            targets = None
-            has_annotations = False
-        for base_qp in args.validation_qps:
-            lambda_feature = interpolate_lambda(
-                base_qp,
-                args.lambda_min,
-                args.lambda_max,
-                args.lambda_scale,
-            )
-            seed_metrics = system.prepare_gop(frames[:, 0], base_qp)
-            _, metrics = system(
-                frames[:, 1:],
-                base_qp,
-                1,
-                lambda_feature,
-            )
-            metrics.update(seed_metrics)
-            entries_by_qp[base_qp].append(
-                {key: value.detach().cpu() for key, value in metrics.items()}
-            )
-            if map_detector is not None and has_annotations:
-                reconstructed = system.reconstruct_gop(frames, base_qp)
-                detections = map_detector(
-                    [
-                        _as_yolo_image(reconstructed[0, frame_index])
-                        for frame_index in range(reconstructed.shape[1])
-                    ],
-                    size=args.map_detector_size,
-                ).xyxy
-                for frame_index, prediction in enumerate(detections):
-                    target_boxes = targets[frame_index]["boxes"][0]
-                    target_classes = targets[frame_index]["classes"][0]
-                    prediction = prediction.detach().cpu()
-                    map_evaluators[base_qp].add(
-                        image_id=next_image_id[base_qp],
-                        predicted_boxes=prediction[:, :4],
-                        predicted_scores=prediction[:, 4],
-                        predicted_classes=prediction[:, 5].long(),
-                        target_boxes=target_boxes,
-                        target_classes=target_classes,
-                    )
-                    next_image_id[base_qp] += 1
-    by_qp = {qp: aggregate_entries(entries) for qp, entries in entries_by_qp.items()}
-    mean = {
-        key: sum(metrics[key] for metrics in by_qp.values()) / len(by_qp)
-        for key in next(iter(by_qp.values()))
-    }
-    mean_log_objective = sum(
-        VideoVCMSystem.selection_score(metrics) for metrics in by_qp.values()
-    ) / len(by_qp)
-    proxy_score = math.exp(mean_log_objective)
-    map50 = map5095 = None
-    if map_evaluators is not None and all(evaluator.image_ids for evaluator in map_evaluators.values()):
-        map_metrics = {qp: evaluator.compute() for qp, evaluator in map_evaluators.items()}
-        map50 = sum(metrics["map50"] for metrics in map_metrics.values()) / len(map_metrics)
-        map5095 = sum(metrics["map5095"] for metrics in map_metrics.values()) / len(map_metrics)
-        for qp, metrics in map_metrics.items():
-            by_qp[qp]["map50"] = float(metrics["map50"])
-            by_qp[qp]["map5095"] = float(metrics["map5095"])
-        mean["map50"] = float(map50)
-        mean["map5095"] = float(map5095)
-    return ValidationResult(mean, by_qp, proxy_score, map50, map5095)
+    freeze_bn(system.module.student_front)
+    sums = {'loss':0.0, 'bpp':0.0, 'feature_mse':0.0, 'psnr':0.0}
+    count = 0
+    val_qps = [int(x) for x in args.val_qps.split(',') if x.strip()]
+    for bi, frames in enumerate(loader):
+        qp = int(fixed_qp if fixed_qp is not None else val_qps[bi % len(val_qps)])
+        x0_hat, p_yuv, p_rgb, teacher_feats = prepare_batch(frames, device, i_net, teacher, qp, bool(args.amp))
+        with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=bool(args.amp)):
+            out = system(x0_hat, p_yuv, p_rgb, teacher_feats, qp, lambda_for_qp(qp, args))
+        bs = frames.shape[0]
+        for k in sums:
+            sums[k] += float(out[k].detach().item()) * bs
+        count += bs
+    return reduce_metrics(sums, count, device)
 
 
-class TrainingLogger:
-    """Durable epoch logs and a run-specific plot generated during cleanup.
-
-    Every checkpoint embeds ``history``. A resumed Kaggle run can therefore
-    rebuild a cumulative CSV and plot even when only the checkpoint survived.
-    """
-
-    PLOT_METRICS = (
-        ("total_loss", "Total loss"),
-        ("estimated_bpp", "Estimated BPP"),
-        ("feature_mse", "Feature MSE"),
-    )
-
-    def __init__(
-        self,
-        directory: Path,
-        args: argparse.Namespace,
-        metric_names: tuple[str, ...],
-        previous_history: tuple[dict[str, Any], ...] = (),
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-        run_name = f"video_vcm_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}Z"
-        self.metric_names = metric_names
-        self.validation_qps = tuple(args.validation_qps)
-        self.csv_path = directory / f"{run_name}.csv"
-        self.batch_path = directory / f"{run_name}_batches.jsonl"
-        self.plot_path = directory / f"{run_name}_training_curves.png"
-        self.latest_csv_path = directory / "latest_training_history.csv"
-        self.latest_plot_path = directory / "latest_training_curves.png"
-        self.csv_file = self.csv_path.open("w", newline="", encoding="utf-8")
-        self.batch_file = self.batch_path.open("w", encoding="utf-8")
-        self.fieldnames = [
-            "epoch",
-            "active_num_frames",
-            "optimizer_steps",
-            "dmc_learning_rate",
-            "frontend_learning_rate",
-            "proxy_score",
-            "validation_map50",
-            "validation_map5095",
-            "grad_norm",
-            "dmc_grad_norm",
-            "frontend_grad_norm",
-            "skipped_batches",
-            "epoch_seconds",
-            "gpu_peak_memory_mib",
-            *[f"train_{key}" for key in metric_names],
-            *[f"val_{key}" for key in metric_names],
-            *[
-                f"val_qp{qp}_{key}"
-                for qp in self.validation_qps
-                for key in metric_names
-            ],
-        ]
-        self.writer = csv.DictWriter(self.csv_file, fieldnames=self.fieldnames)
-        self.writer.writeheader()
-        self.history: list[dict[str, Any]] = []
-        self._plot_warning_reported = False
-        for previous_row in previous_history:
-            row = {key: previous_row.get(key) for key in self.fieldnames}
-            self.writer.writerow(row)
-            self.history.append(row)
-        self._flush_epoch_log()
-
-    def _flush_epoch_log(self) -> None:
-        self.csv_file.flush()
-        os.fsync(self.csv_file.fileno())
-        shutil.copy2(self.csv_path, self.latest_csv_path)
-
-    @staticmethod
-    def _numeric_series(
-        history: list[dict[str, Any]],
-        key: str,
-    ) -> tuple[list[int], list[float]]:
-        epochs: list[int] = []
-        values: list[float] = []
-        for row in history:
-            value = row.get(key)
-            if value in (None, ""):
-                continue
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(numeric):
-                continue
-            epochs.append(int(row["epoch"]))
-            values.append(numeric)
-        return epochs, values
-
-    def update_plot(self) -> None:
-        """Atomically render loss, rate and feature curves for the whole run."""
-        if not self.history:
-            return
-        try:
-            import matplotlib
-
-            matplotlib.use("Agg")
-            from matplotlib import pyplot as plt
-
-            figure, axes = plt.subplots(1, 3, figsize=(16, 4.8))
-            for axis, (metric, title) in zip(axes, self.PLOT_METRICS, strict=True):
-                train_epochs, train_values = self._numeric_series(
-                    self.history,
-                    f"train_{metric}",
-                )
-                validation_epochs, validation_values = self._numeric_series(
-                    self.history,
-                    f"val_{metric}",
-                )
-                if train_values:
-                    axis.plot(
-                        train_epochs,
-                        train_values,
-                        marker="o",
-                        linewidth=2,
-                        label="train",
-                    )
-                if validation_values:
-                    axis.plot(
-                        validation_epochs,
-                        validation_values,
-                        marker="s",
-                        linewidth=2,
-                        label="validation (4-QP mean)",
-                    )
-                axis.set_title(title)
-                axis.set_xlabel("Epoch")
-                axis.grid(True, alpha=0.3)
-                axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4))
-                if train_values or validation_values:
-                    axis.legend()
-
-            last_epoch = int(self.history[-1]["epoch"])
-            figure.suptitle(
-                f"DCVC-RT VCM training curves - through epoch {last_epoch}"
-            )
-            figure.tight_layout()
-            temporary = self.plot_path.with_suffix(".png.tmp")
-            figure.savefig(temporary, format="png", dpi=160, bbox_inches="tight")
-            plt.close(figure)
-            temporary.replace(self.plot_path)
-            shutil.copy2(self.plot_path, self.latest_plot_path)
-        except Exception as error:  # a plot failure must not kill a long run
-            if not self._plot_warning_reported:
-                print(f"warning: could not update training plot: {error}")
-                self._plot_warning_reported = True
-
-    def log_batch(self, record: dict[str, Any]) -> None:
-        self.batch_file.write(json.dumps(record, sort_keys=True) + "\n")
-        self.batch_file.flush()
-
-    def log_epoch(
-        self,
-        metadata: dict[str, Any],
-        train_metrics: dict[str, float],
-        validation: ValidationResult | None,
-    ) -> None:
-        row = dict(metadata)
-        row["validation_map50"] = validation.map50 if validation else None
-        row["validation_map5095"] = validation.map5095 if validation else None
-        row.update({f"train_{key}": train_metrics.get(key) for key in self.metric_names})
-        if validation is not None:
-            row.update({f"val_{key}": validation.mean.get(key) for key in self.metric_names})
-            for qp, metrics in validation.by_qp.items():
-                row.update(
-                    {
-                        f"val_qp{qp}_{key}": metrics.get(key)
-                        for key in self.metric_names
-                    }
-                )
-        row = {key: row.get(key) for key in self.fieldnames}
-        self.writer.writerow(row)
-        self.history.append(row)
-        self._flush_epoch_log()
-
-    def close(self) -> None:
-        if self.history:
-            self.update_plot()
-        self.csv_file.close()
-        self.batch_file.close()
-
-
-def rng_state() -> dict[str, Any]:
-    state: dict[str, Any] = {
-        "python": random.getstate(),
-        "torch_cpu": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        state["torch_cuda"] = torch.cuda.get_rng_state()
-    return state
-
-
-def gather_rng_states(context: DistributedContext) -> list[dict[str, Any]]:
-    local = rng_state()
-    if not context.enabled:
-        return [local]
-    gathered: list[dict[str, Any] | None] = [None] * context.world_size
-    dist.all_gather_object(gathered, local)
-    return [state for state in gathered if state is not None]
-
-
-def restore_rng_state(states: list[dict[str, Any]] | None, context: DistributedContext) -> None:
-    if not states or context.rank >= len(states):
+def save_epoch_plot(history_path, output_path):
+    rows = [
+        json.loads(line)
+        for line in history_path.read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    if not rows:
         return
-    state = states[context.rank]
-    random.setstate(state["python"])
-    torch.set_rng_state(state["torch_cpu"])
-    if torch.cuda.is_available() and "torch_cuda" in state:
-        torch.cuda.set_rng_state(state["torch_cuda"])
-
-
-def save_checkpoint(
-    path: Path,
-    epoch: int,
-    system: VideoVCMSystem,
-    optimizer: optim.Optimizer,
-    scheduler: optim.lr_scheduler.LRScheduler,
-    args: argparse.Namespace,
-    train_metrics: dict[str, float],
-    validation: ValidationResult | None,
-    best_proxy_score: float,
-    best_map5095: float,
-    optimizer_steps: int,
-    rng_states: list[dict[str, Any]],
-    epoch_history: list[dict[str, Any]],
-) -> None:
-    payload = {
-        "schema_version": 13,
-        "epoch": epoch,
-        "training_stage": args.training_stage,
-        "dmc_state_dict": system.dmc.state_dict(),
-        "cloned_frontend_state_dict": system.objective.cloned_frontend_state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict(),
-        "optimizer_steps": optimizer_steps,
-        "best_proxy_score": best_proxy_score,
-        "best_map5095": best_map5095,
-        "train_metrics": train_metrics,
-        "validation_metrics": validation.mean if validation else None,
-        "validation_metrics_by_qp": validation.by_qp if validation else None,
-        "validation_proxy_score": validation.proxy_score if validation else None,
-        "rng_states": rng_states,
-        "epoch_history": list(epoch_history),
-        "protocol": {
-            "training_scope": "DMC plus cloned YOLO layers 0..4",
-            "frozen": ["DCVC-RT DMCI", "YOLO teacher", "YOLO task backend"],
-            "colour": "full-range BT.709 YCbCr 4:4:4 inside codec; RGB inside YOLO",
-            "objective": "estimated_bpp + lambda_feature * multi_level_feature_mse",
-            "gaussian_rate_scale_domain": "coder table [0.11,16], 128 log levels",
-            "codec_training_implementation": "autograd-safe PyTorch path",
-            "base_qp_sampling": "uniform integer [0, 63] per rank and batch",
-            "qp_offsets": QP_OFFSETS,
-            "lambda_min": args.lambda_min,
-            "lambda_max": args.lambda_max,
-            "lambda_scale": args.lambda_scale,
-            "validation_qps": tuple(args.validation_qps),
-            "crop_size": args.crop_size,
-            "crop_mode": args.crop_mode,
-            "aware_crop_probability": args.aware_crop_probability,
-            "select_checkpoint_by_map": args.select_checkpoint_by_map,
-            "validation_samples_per_sequence": args.validation_samples_per_sequence,
-            "map_detector_size": args.map_detector_size,
-            "map_confidence_threshold": args.map_confidence_threshold,
-            "map_nms_iou_threshold": args.map_nms_iou_threshold,
-            "map_max_detections": args.map_max_detections,
-            "tbptt_steps": args.tbptt_steps,
-            "vimeo_curriculum_frames": tuple(args.vimeo_curriculum_frames),
-            "vimeo_curriculum_start_epochs": tuple(
-                args.vimeo_curriculum_start_epochs
-            ),
-        },
-        "feature_objective": {
-            "task_model": args.task_model,
-            "layer_indices": system.objective.feature_layer_indices,
-            "topology": system.objective.feature_topology,
-            "cloned_frontend_last_layer": (
-                system.objective.cloned_frontend_last_layer
-            ),
-            "frozen_task_backend_layers": "5..23 plus Detect",
-            "normalized_layer_weights": system.objective.layer_weights.detach().cpu().tolist(),
-            "teacher_frontend": "frozen_pretrained",
-            "reconstruction_frontend": (
-                "jointly_trainable_clone"
-                if system.objective.train_cloned_frontend
-                else "frozen_clone_ablation"
-            ),
-            "batch_norm_statistics": "frozen",
-            "inspiration": "TransTIC multi-level FPN feature distortion",
-        },
-        "optimizer_config": {
-            "name": "AdamW",
-            "learning_rate": args.learning_rate,
-            "frontend_learning_rate": args.frontend_learning_rate,
-            "weight_decay": args.weight_decay,
-            "train_cloned_frontend": system.objective.train_cloned_frontend,
-            "accumulation_steps": args.accumulation_steps,
-            "grad_clip": args.grad_clip,
-            "lr_milestones": tuple(args.lr_milestones),
-            "lr_gamma": args.lr_gamma,
-        },
-        "source_checkpoints": {
-            "image_checkpoint_sha256": sha256_file(args.image_checkpoint),
-            "video_initialization_sha256": (
-                sha256_file(args.video_init) if args.video_init else None
-            ),
-            "yolov5_weights_sha256": (
-                sha256_file(args.yolov5_weights) if args.yolov5_weights else None
-            ),
-        },
-    }
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, temporary)
-    temporary.replace(path)
-
-
-def restore_training(
-    path: str | None,
-    system: VideoVCMSystem,
-    optimizer: optim.Optimizer,
-    scheduler: optim.lr_scheduler.LRScheduler,
-    context: DistributedContext,
-    args: argparse.Namespace,
-) -> RestoredState:
-    if path is None:
-        return RestoredState()
-    # Keep serialized RNG byte tensors on CPU; module/optimizer loaders move
-    # parameter state to the appropriate device.
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    schema_version = checkpoint.get("schema_version")
-    if schema_version not in (12, 13):
-        raise ValueError(
-            "Only schema-12/13 checkpoints can be resumed; use --video-init otherwise"
-        )
-    if schema_version == 12 and (
-        args.crop_mode != "random" or args.select_checkpoint_by_map
+    epochs = [row.get('epoch_number', row['epoch'] + 1) for row in rows]
+    figure, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    for axis, metric, title in zip(
+        axes,
+        ('loss', 'bpp', 'feature_mse'),
+        ('Total Loss', 'BPP', 'Feature MSE'),
     ):
-        raise ValueError(
-            "Schema-12 used random crops and proxy checkpoint selection. Start the "
-            "new object-aware/mAP protocol with --video-init <old-checkpoint>; "
-            "do not use --resume."
-        )
-    if checkpoint.get("training_stage") != args.training_stage:
-        raise ValueError("Resume checkpoint training stage does not match --training-stage")
-    saved_protocol = checkpoint.get("protocol", {})
-    expected_protocol = {
-        "lambda_min": args.lambda_min,
-        "lambda_max": args.lambda_max,
-        "lambda_scale": args.lambda_scale,
-        "validation_qps": tuple(args.validation_qps),
-        "tbptt_steps": args.tbptt_steps,
-        "vimeo_curriculum_frames": tuple(args.vimeo_curriculum_frames),
-        "vimeo_curriculum_start_epochs": tuple(
-            args.vimeo_curriculum_start_epochs
-        ),
-        "crop_size": args.crop_size,
-        "crop_mode": args.crop_mode,
-        "aware_crop_probability": args.aware_crop_probability,
-        "select_checkpoint_by_map": args.select_checkpoint_by_map,
-        "validation_samples_per_sequence": args.validation_samples_per_sequence,
-        "map_detector_size": args.map_detector_size,
-        "map_confidence_threshold": args.map_confidence_threshold,
-        "map_nms_iou_threshold": args.map_nms_iou_threshold,
-        "map_max_detections": args.map_max_detections,
-    }
-    for key, expected in expected_protocol.items():
-        saved = saved_protocol.get(key)
-        if saved is not None and saved != expected:
-            raise ValueError(
-                f"Resume checkpoint {key}={saved!r} does not match current {expected!r}"
+        axis.plot(epochs, [row['train'][metric] for row in rows], 'o-', label='Train')
+        axis.plot(epochs, [row['val'][metric] for row in rows], 's--', label='Validation')
+        axis.set(xlabel='Epoch', ylabel=title, title=title)
+        axis.grid(alpha=0.3)
+        axis.legend()
+    figure.suptitle('Random QP 0..63 — mapped lambda 1..64')
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=180, bbox_inches='tight')
+    plt.close(figure)
+
+
+def main():
+    args = parse_args()
+    if not 0 <= args.qp_min < args.qp_max <= 63:
+        raise ValueError('QP range must satisfy 0 <= qp_min < qp_max <= 63')
+    if not 0 < args.lambda_min < args.lambda_max:
+        raise ValueError('Lambda range must satisfy 0 < lambda_min < lambda_max')
+    rank, world, local_rank, device = setup_ddp(args.seed)
+
+    sys.path.insert(0, args.dcvc_rt)
+    global DMC, DMCI, get_state_dict, rgb2ycbcr, ycbcr2rgb
+    from src.models.video_model import DMC
+    from src.models.image_model import DMCI
+    from src.utils.common import get_state_dict
+    from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
+
+    out_dir = Path(args.output_dir)
+    if is_main():
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir/'config.json').write_text(json.dumps(vars(args), indent=2))
+
+    experiment = None
+    if is_main() and args.comet:
+        try:
+            import comet_ml
+            experiment = comet_ml.start(
+                project_name=args.comet_project,
+                experiment_config=comet_ml.ExperimentConfig(
+                    name=out_dir.name,
+                    parse_args=False,
+                ),
             )
-    saved_feature = checkpoint.get("feature_objective", {})
-    if tuple(saved_feature.get("layer_indices", ())) != system.objective.feature_layer_indices:
-        raise ValueError("Resume checkpoint feature layers do not match current settings")
-    if int(saved_feature.get("cloned_frontend_last_layer", -1)) != (
-        system.objective.cloned_frontend_last_layer
-    ):
-        raise ValueError("Resume checkpoint cloned front-end topology does not match")
-    saved_weights = tuple(saved_feature.get("normalized_layer_weights", ()))
-    current_weights = tuple(system.objective.layer_weights.detach().cpu().tolist())
-    if len(saved_weights) != len(current_weights) or any(
-        not math.isclose(float(saved), float(current), rel_tol=1e-7, abs_tol=1e-9)
-        for saved, current in zip(saved_weights, current_weights)
-    ):
-        raise ValueError("Resume checkpoint feature-layer weights do not match")
-    saved_optimizer = checkpoint.get("optimizer_config", {})
-    if bool(saved_optimizer.get("train_cloned_frontend")) != system.objective.train_cloned_frontend:
-        raise ValueError("Resume checkpoint cloned-front-end setting does not match")
-    expected_optimizer = {
-        "learning_rate": args.learning_rate,
-        "frontend_learning_rate": args.frontend_learning_rate,
-        "weight_decay": args.weight_decay,
-        "accumulation_steps": args.accumulation_steps,
-        "grad_clip": args.grad_clip,
-        "lr_milestones": tuple(args.lr_milestones),
-        "lr_gamma": args.lr_gamma,
-    }
-    for key, expected in expected_optimizer.items():
-        saved = saved_optimizer.get(key)
-        if isinstance(expected, tuple) and saved is not None:
-            saved = tuple(saved)
-        if saved is not None and saved != expected:
-            raise ValueError(
-                f"Resume checkpoint optimizer {key}={saved!r} does not match "
-                f"current {expected!r}"
-            )
-    saved_image_hash = checkpoint.get("source_checkpoints", {}).get(
-        "image_checkpoint_sha256"
-    )
-    if saved_image_hash and saved_image_hash != sha256_file(args.image_checkpoint):
-        raise ValueError("Resume checkpoint was created with a different DMCI checkpoint")
-    system.dmc.load_state_dict(checkpoint["dmc_state_dict"], strict=True)
-    system.objective.load_cloned_frontend_state_dict(
-        checkpoint["cloned_frontend_state_dict"]
-    )
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-    scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-    restore_rng_state(checkpoint.get("rng_states"), context)
-    return RestoredState(
-        start_epoch=int(checkpoint["epoch"]) + 1,
-        best_proxy_score=float(checkpoint.get("best_proxy_score", float("inf"))),
-        best_map5095=float(checkpoint.get("best_map5095", float("-inf"))),
-        optimizer_steps=int(checkpoint.get("optimizer_steps", 0)),
-        epoch_history=tuple(checkpoint.get("epoch_history", ())),
-    )
+            experiment.log_parameters(vars(args))
+            print('COMET: enabled', flush=True)
+        except Exception as exc:
+            print('COMET DISABLED:', repr(exc), flush=True)
 
+    teacher, student = load_yolo_front(args.yolo_repo, args.yolo_weights, device, 5)
+    freeze_bn(student)
 
-def copy_checkpoint(source: Path, destination: Path) -> None:
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
-    shutil.copy2(source, temporary)
-    temporary.replace(destination)
+    i_net = DMCI().to(device)
+    i_net.load_state_dict(get_state_dict(args.image_ckpt), strict=True)
+    i_net.eval()
+    for p in i_net.parameters(): p.requires_grad_(False)
 
+    p_net = DMC().to(device)
+    p_net.load_state_dict(get_state_dict(args.video_ckpt), strict=True)
+    actual_offsets = tuple(p_net.qp_shift[index] for index in VCMSystem.INDEX_MAP)
+    if actual_offsets != QP_OFFSETS:
+        raise RuntimeError(f'DCVC-RT QP offsets are {actual_offsets}, expected {QP_OFFSETS}')
 
-def prune_periodic_checkpoints(directory: Path, keep: int) -> None:
-    checkpoints: list[tuple[int, Path]] = []
-    for path in directory.glob("epoch_*.pt"):
-        match = re.fullmatch(r"epoch_(\d+)\.pt", path.name)
-        if match:
-            checkpoints.append((int(match.group(1)), path))
-    checkpoints.sort()
-    for _, path in checkpoints[:-keep] if keep else checkpoints:
-        path.unlink()
-
-
-def validate_args(args: argparse.Namespace) -> None:
-    schedule = get_schedule(args.training_stage)
-    if args.resume and args.video_init:
-        raise ValueError("Use --resume or --video-init, not both")
-    if not args.resume and not args.video_init:
-        raise ValueError("A new run requires --video-init with pretrained DCVC-RT DMC weights")
-    if not Path(args.image_checkpoint).is_file():
-        raise FileNotFoundError(f"Image checkpoint not found: {args.image_checkpoint}")
-    if args.crop_size % 16:
-        raise ValueError("crop_size must be divisible by 16")
-    if args.crop_size < 128:
-        raise ValueError("crop_size must be at least 128")
-    if not 0.0 <= args.aware_crop_probability <= 1.0:
-        raise ValueError("aware_crop_probability must be in [0, 1]")
-    if args.validation_samples_per_sequence < 1:
-        raise ValueError("validation_samples_per_sequence must be positive")
-    if args.map_detector_size < 32 or args.map_detector_size % 32:
-        raise ValueError("map_detector_size must be a positive multiple of 32")
-    if not 0.0 <= args.map_confidence_threshold <= 1.0:
-        raise ValueError("map_confidence_threshold must be in [0, 1]")
-    if not 0.0 < args.map_nms_iou_threshold <= 1.0:
-        raise ValueError("map_nms_iou_threshold must be in (0, 1]")
-    if args.map_max_detections < 1:
-        raise ValueError("map_max_detections must be positive")
-    if args.batch_size_per_gpu != 1:
-        raise ValueError("DCVC-RT sequence training currently requires batch_size_per_gpu=1")
-    if args.accumulation_steps < 1 or args.tbptt_steps < 0:
-        raise ValueError("accumulation_steps must be positive and tbptt_steps non-negative")
-    if args.learning_rate <= 0 or args.frontend_learning_rate <= 0:
-        raise ValueError("learning rates must be positive")
-    if args.weight_decay < 0 or args.grad_clip <= 0:
-        raise ValueError("weight_decay must be non-negative and grad_clip positive")
-    if not args.lr_milestones or any(epoch < 1 for epoch in args.lr_milestones):
-        raise ValueError("lr_milestones must contain positive epoch numbers")
-    if tuple(sorted(set(args.lr_milestones))) != tuple(args.lr_milestones):
-        raise ValueError("lr_milestones must be unique and strictly increasing")
-    if not 0 < args.lr_gamma <= 1:
-        raise ValueError("lr_gamma must be in (0, 1]")
-    if args.epochs < 1 or args.validate_every < 1:
-        raise ValueError("epochs and validate_every must be positive")
-    if args.save_every < 0 or args.keep_periodic_checkpoints < 0:
-        raise ValueError("save_every and keep_periodic_checkpoints must be non-negative")
-    if args.log_every < 1:
-        raise ValueError("log_every must be positive")
-    if len(args.validation_qps) != 4 or len(set(args.validation_qps)) != 4:
-        raise ValueError("Exactly four distinct validation QPs are required")
-    if any(not 0 <= qp <= 63 for qp in args.validation_qps):
-        raise ValueError("Validation QPs must be in [0, 63]")
-    if args.max_batches is not None and args.max_batches < 1:
-        raise ValueError("max_batches must be positive")
-    if args.max_validation_batches is not None and args.max_validation_batches < 1:
-        raise ValueError("max_validation_batches must be positive")
-    interpolate_lambda(0, args.lambda_min, args.lambda_max, args.lambda_scale)
-    get_epoch_num_frames(args, 1)
-    if schedule.name == "reds8" and not (args.video_init or args.resume):
-        raise ValueError("REDS fine-tuning requires a video initialization")
-
-
-def run_training(args: argparse.Namespace) -> None:
-    validate_args(args)
-    context = init_distributed()
-    logger: TrainingLogger | None = None
-    try:
-        seed_everything(args.seed, context.rank, args.deterministic)
-        if context.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(context.device)
-
-        train_loader, train_sampler = make_loader(
-            args, context, args.data_dir, args.train_list, training=True
-        )
-        validation_loader = None
-        if context.is_main and args.val_dir:
-            validation_loader, _ = make_loader(
-                args, context, args.val_dir, args.val_list, training=False
-            )
-
-        image_model = DMCI()
-        load_image_weights(image_model, args.image_checkpoint)
-        objective = VCMLoss(
-            args.task_model,
-            args.feature_layer_indices,
-            args.feature_layer_weights,
-            yolov5_repository=args.yolov5_repo,
-            yolov5_weights=args.yolov5_weights,
-            train_cloned_frontend=args.train_cloned_frontend,
-            cloned_frontend_last_layer=args.cloned_frontend_last_layer,
-        )
-        system = VideoVCMSystem(image_model, DMC(), objective).to(context.device)
-        if args.video_init:
-            load_video_initialization(system, args.video_init)
-
-        optimizer = make_optimizer(system, args)
-        scheduler = optim.lr_scheduler.MultiStepLR(
-            optimizer,
-            milestones=tuple(args.lr_milestones),
-            gamma=args.lr_gamma,
-        )
-        restored = restore_training(
-            args.resume,
-            system,
-            optimizer,
-            scheduler,
-            context,
-            args,
-        )
-        trainable_parameters = [
-            parameter
-            for group in optimizer.param_groups
-            for parameter in group["params"]
-        ]
-        dmc_parameters = [parameter for parameter in system.dmc.parameters() if parameter.requires_grad]
-        frontend_parameters = [
-            parameter
-            for parameter in system.objective.reconstruction_extractor.parameters()
-            if parameter.requires_grad
-        ]
-
-        if context.enabled:
-            find_unused_parameters = ddp_find_unused_parameters(args.tbptt_steps)
-            model: VideoVCMSystem | DDP = DDP(
-                system,
-                device_ids=[context.local_rank] if context.device.type == "cuda" else None,
-                output_device=context.local_rank if context.device.type == "cuda" else None,
-                broadcast_buffers=False,
-                find_unused_parameters=find_unused_parameters,
-            )
-        else:
-            model = system
-
-        map_detector = None
-        if context.is_main and args.select_checkpoint_by_map:
-            if (
-                validation_loader is None
-                or not validation_loader.dataset.has_complete_object_annotations
-            ):
-                raise ValueError(
-                    "--select-checkpoint-by-map requires every validation sequence "
-                    "to have MOT annotations at <sequence>/../gt/gt.txt; do not use "
-                    "the unlabeled MOT17 test split for validation mAP"
+    start_epoch = 0
+    best_val = float('inf')
+    bad_epochs = 0
+    resume_obj = None
+    model_ckpt = args.model_ckpt or args.resume
+    if model_ckpt:
+        resume_obj = torch.load(model_ckpt, map_location='cpu', weights_only=False)
+        if 'p_net' in resume_obj:
+            p_net.load_state_dict(resume_obj['p_net'], strict=True)
+        if 'student_front' in resume_obj:
+            student.load_state_dict(resume_obj['student_front'], strict=True)
+        if args.resume:
+            saved_args = resume_obj.get('args', {})
+            for key in ('qp_min', 'qp_max', 'lambda_min', 'lambda_max', 'p_frames'):
+                if float(saved_args.get(key, float('nan'))) != float(getattr(args, key)):
+                    raise RuntimeError(f'Resume checkpoint uses a different {key}')
+            if tuple(resume_obj.get('qp_offsets', ())) != QP_OFFSETS:
+                raise RuntimeError('Resume checkpoint uses different hierarchical QP offsets')
+            if tuple(resume_obj.get('distortion_weights', ())) != DISTORTION_WEIGHTS:
+                raise RuntimeError('Resume checkpoint uses different distortion weights')
+            if not bool(resume_obj.get('epoch_complete', False)):
+                raise RuntimeError(
+                    'Refusing to resume a legacy/partial checkpoint because epoch_complete=True '
+                    'is not recorded. Start from a clean output directory or a verified full-epoch checkpoint.'
                 )
-            map_detector = load_yolov5(
-                args.task_model,
-                repository=args.yolov5_repo,
-                weights=args.yolov5_weights,
-            ).to(context.device).eval()
-            map_detector.conf = args.map_confidence_threshold
-            map_detector.iou = args.map_nms_iou_threshold
-            map_detector.max_det = args.map_max_detections
-            for parameter in map_detector.parameters():
-                parameter.requires_grad_(False)
+            start_epoch = int(resume_obj.get('epoch', -1)) + 1
+            best_val = float(resume_obj.get('best_val', best_val))
+            bad_epochs = int(resume_obj.get('bad_epochs', 0))
 
-        checkpoint_dir = Path(args.checkpoint_dir)
-        if context.is_main:
-            checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            metric_names = (*FIXED_METRICS, *system.objective.layer_metric_names, "i_rgb_mse", "i_rgb_psnr")
-            logger = TrainingLogger(
-                checkpoint_dir / "logs",
-                args,
-                metric_names,
-                previous_history=restored.epoch_history,
+    system_raw = VCMSystem(p_net, student).to(device)
+    system = DDP(system_raw, device_ids=[local_rank], output_device=local_rank,
+                 broadcast_buffers=False, find_unused_parameters=False)
+
+    train_loader, val_loader, train_sampler, train_ds, val_ds = make_loaders(args, rank, world)
+
+    # Ground-truth dataset accounting for THIS attached Kaggle dataset.
+    if is_main():
+        dataset_info = {
+            'train_list_sequences': len(train_ds),
+            'val_list_sequences': len(val_ds),
+            'world_size': world,
+            'batch_per_gpu': args.batch_per_gpu,
+            'grad_accum': args.grad_accum,
+            'p_frames': args.p_frames,
+            'frames_loaded_per_sequence': 1 + args.p_frames,
+            'train_sampler_samples_per_rank': int(train_sampler.num_samples),
+            'train_sampler_total_size': int(train_sampler.total_size),
+            'train_loader_batches_per_rank': len(train_loader),
+            'effective_train_sequences_per_full_epoch': (
+                len(train_loader) * args.batch_per_gpu * world
+            ),
+            'note': (
+                'max_train_samples=0 means all lines in the attached sep_trainlist.txt; '
+                'it does not imply a particular official Vimeo-90K split size.'
+            ),
+        }
+        (out_dir/'dataset_info.json').write_text(
+            json.dumps(dataset_info, indent=2), encoding='utf-8'
+        )
+        print('DATASET INFO:', json.dumps(dataset_info), flush=True)
+
+    if args.eval_only:
+        qps = [int(x) for x in args.eval_qps.split(',') if x.strip()]
+        rows = []
+        for qp in qps:
+            metrics = validate(system, i_net, teacher, val_loader, device, args, fixed_qp=qp)
+            if is_main():
+                row = {'base_qp':qp, **metrics}
+                rows.append(row)
+                print('EVAL', row, flush=True)
+        if is_main():
+            (out_dir/'eval_sweep.json').write_text(json.dumps(rows, indent=2))
+            with open(out_dir/'eval_sweep.csv','w',newline='') as f:
+                w = csv.DictWriter(f, fieldnames=rows[0].keys())
+                w.writeheader(); w.writerows(rows)
+        if experiment is not None:
+            experiment.end()
+        cleanup(); return
+
+    params_video = [p for p in system.module.p_net.parameters() if p.requires_grad]
+    params_yolo = [p for p in system.module.student_front.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam([
+        {'params':params_video, 'lr':args.lr_video},
+        {'params':params_yolo, 'lr':args.lr_yolo},
+    ], weight_decay=args.weight_decay)
+    scaler = torch.amp.GradScaler('cuda', enabled=bool(args.amp))
+
+    if args.resume and resume_obj is not None:
+        if 'optimizer' in resume_obj: optimizer.load_state_dict(resume_obj['optimizer'])
+        if 'scaler' in resume_obj: scaler.load_state_dict(resume_obj['scaler'])
+
+    history_path = out_dir/'history.jsonl'
+    history_csv_path = out_dir/'history.csv'
+    epoch_metrics_dir = out_dir/'epoch_metrics'
+    epoch_plots_dir = out_dir/'epoch_plots'
+
+    global_step = int(resume_obj.get('global_step', 0)) if (args.resume and resume_obj is not None) else 0
+    optimizer_step = int(resume_obj.get('optimizer_step', 0)) if (args.resume and resume_obj is not None) else 0
+
+    if is_main():
+        epoch_metrics_dir.mkdir(parents=True, exist_ok=True)
+        epoch_plots_dir.mkdir(parents=True, exist_ok=True)
+        if not args.resume:
+            # Fresh run: never append to stale histories from an older experiment.
+            history_path.write_text('', encoding='utf-8')
+            if history_csv_path.exists():
+                history_csv_path.unlink()
+            for p in epoch_metrics_dir.glob('epoch_*.json'):
+                p.unlink()
+
+    dist.barrier()
+    optimizer.zero_grad(set_to_none=True)
+
+    for epoch in range(start_epoch, args.epochs):
+        train_sampler.set_epoch(epoch)
+        system.train()
+        freeze_bn(system.module.student_front)
+        sums = {'loss':0.0, 'bpp':0.0, 'feature_mse':0.0, 'psnr':0.0}
+        count = 0
+        epoch_steps = 0
+        epoch_optimizer_steps = 0
+        epoch_start_time = time.time()
+
+        for it, frames in enumerate(train_loader):
+            base_qp = synchronized_random_qp(args, device)
+            lambda_machine = lambda_for_qp(base_qp, args)
+            x0_hat, p_yuv, p_rgb, teacher_feats = prepare_batch(frames, device, i_net, teacher, base_qp, bool(args.amp))
+            # Correct gradient normalization for the final incomplete accumulation group.
+            remainder = len(train_loader) % args.grad_accum
+            in_final_remainder = remainder > 0 and it >= (len(train_loader) - remainder)
+            accum_divisor = remainder if in_final_remainder else args.grad_accum
+
+            do_step = ((it + 1) % args.grad_accum == 0) or (it + 1 == len(train_loader))
+            sync_ctx = contextlib.nullcontext() if do_step else system.no_sync()
+            with sync_ctx:
+                with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=bool(args.amp)):
+                    out = system(x0_hat, p_yuv, p_rgb, teacher_feats, base_qp, lambda_machine)
+                    scaled_loss = out['loss'] / float(accum_divisor)
+                scaler.scale(scaled_loss).backward()
+
+            if do_step:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(system.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                optimizer_step += 1
+                epoch_optimizer_steps += 1
+
+            bs = frames.shape[0]
+            for k in sums:
+                sums[k] += float(out[k].detach().item()) * bs
+            count += bs
+            global_step += 1
+            epoch_steps += 1
+
+            if is_main() and global_step % 20 == 0:
+                print(f"epoch={epoch} step={global_step} qp={base_qp} "
+                      f"loss={out['loss'].item():.6f} bpp={out['bpp'].item():.6f} "
+                      f"feat={out['feature_mse'].item():.6e} lambda={lambda_machine:.6f} "
+                      f"psnr={out['psnr'].item():.3f}", flush=True)
+
+            if args.max_steps and global_step >= args.max_steps:
+                break
+
+        train_m = reduce_metrics(sums, count, device)
+        val_m = validate(system, i_net, teacher, val_loader, device, args)
+
+        epoch_complete = (epoch_steps == len(train_loader))
+        epoch_elapsed = time.time() - epoch_start_time
+
+        if is_main():
+            improved = val_m['loss'] < best_val - args.early_stopping_min_delta
+            if improved:
+                best_val = val_m['loss']
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+            should_stop = (
+                epoch_complete
+                and args.early_stopping_patience > 0
+                and bad_epochs >= args.early_stopping_patience
             )
-            run_config = {
-                **vars(args),
-                "created_utc": datetime.now(timezone.utc).isoformat(),
-                "git_revision": git_revision(),
-                "world_size": context.world_size,
-                "effective_batch_size": (
-                    context.world_size
-                    * args.batch_size_per_gpu
-                    * args.accumulation_steps
-                ),
-                "qp_offsets": QP_OFFSETS,
-                "image_checkpoint_sha256": sha256_file(args.image_checkpoint),
-                "video_initialization_sha256": (
-                    sha256_file(args.video_init) if args.video_init else None
-                ),
-                "color_pipeline": "RGB -> full-range BT.709 YCbCr444 -> codec -> RGB -> YOLO",
-                "codec_training_implementation": "autograd-safe PyTorch path",
-                "custom_cuda_inference_disabled": True,
-                "gaussian_rate_scale_domain": "coder table [0.11,16], 128 log levels",
-                "ddp_find_unused_parameters": ddp_find_unused_parameters(
-                    args.tbptt_steps
-                ),
-                "feature_topology": system.objective.feature_topology,
-                "cloned_frontend_layers": (
-                    f"0..{system.objective.cloned_frontend_last_layer}"
-                ),
+
+            rec = {
+                'epoch': epoch,
+                'epoch_number': epoch + 1,
+                'epoch_complete': epoch_complete,
+                'global_step': global_step,
+                'steps_this_epoch': epoch_steps,
+                'expected_steps_full_epoch': len(train_loader),
+                'optimizer_step': optimizer_step,
+                'optimizer_updates_this_epoch': epoch_optimizer_steps,
+                'samples_seen_global_this_epoch': epoch_steps * args.batch_per_gpu * world,
+                'lambda_range': [args.lambda_min, args.lambda_max],
+                'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
+                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_offsets': list(QP_OFFSETS),
+                'distortion_weights': list(DISTORTION_WEIGHTS),
+                'elapsed_sec': epoch_elapsed,
+                'best_val_loss': best_val,
+                'early_stopping_bad_epochs': bad_epochs,
+                'early_stopping_patience': args.early_stopping_patience,
+                'early_stopped': should_stop,
+                'train': train_m,
+                'val': val_m,
             }
-            (checkpoint_dir / "run_config.json").write_text(
-                json.dumps(run_config, indent=2), encoding="utf-8"
-            )
-            print(
-                f"stage={args.training_stage}, world_size={context.world_size}, "
-                f"train_samples={len(train_loader.dataset)}, effective_batch="
-                f"{run_config['effective_batch_size']}, qp_offsets={list(QP_OFFSETS)}"
-            )
 
-        best_proxy_score = restored.best_proxy_score
-        best_map5095 = restored.best_map5095
-        optimizer_steps = restored.optimizer_steps
-        latest_path = checkpoint_dir / "latest.pt"
-        for epoch in range(restored.start_epoch, args.epochs + 1):
-            epoch_start = time.perf_counter()
-            active_num_frames = get_epoch_num_frames(args, epoch)
-            train_loader.dataset.set_num_frames(active_num_frames)
-            if train_sampler is not None:
-                train_sampler.set_epoch(epoch)
-            model.train()
-            optimizer.zero_grad(set_to_none=True)
-            metric_sums: dict[str, float] = {}
-            valid_batches = 0
-            skipped_batches = 0
-            micro_in_window = 0
-            grad_norms: list[float] = []
-            dmc_grad_norms: list[float] = []
-            frontend_grad_norms: list[float] = []
-            total_batches = len(train_loader)
-            if args.max_batches is not None:
-                total_batches = min(total_batches, args.max_batches)
-            progress = tqdm(
-                total=total_batches,
-                desc=f"epoch {epoch}/{args.epochs} ({active_num_frames} frames)",
-                disable=not context.is_main,
-            )
-            for batch_index, frames in enumerate(train_loader):
-                if batch_index >= total_batches:
-                    break
-                is_last_batch = batch_index + 1 == total_batches
-                will_step = micro_in_window + 1 >= args.accumulation_steps or is_last_batch
-                base_qp = random.randint(0, 63)
-                lambda_feature = interpolate_lambda(
-                    base_qp,
-                    args.lambda_min,
-                    args.lambda_max,
-                    args.lambda_scale,
-                )
-                valid, details = train_gop(
-                    model,
-                    frames.to(context.device, non_blocking=True),
-                    base_qp,
-                    lambda_feature,
-                    args,
-                    context,
-                    synchronize_last_chunk=will_step,
-                )
-                if not valid or details is None:
-                    skipped_batches += 1
-                    micro_in_window = 0
-                    optimizer.zero_grad(set_to_none=True)
-                    progress.update(1)
-                    continue
+            with open(history_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(rec) + '\n')
 
-                valid_batches += 1
-                micro_in_window += 1
-                for key, value in details.items():
-                    metric_sums[key] = metric_sums.get(key, 0.0) + float(value.detach())
+            flat = {
+                'lambda_range': [args.lambda_min, args.lambda_max],
+                'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
+                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_offsets': list(QP_OFFSETS),
+                'distortion_weights': list(DISTORTION_WEIGHTS),
+                'epoch': epoch,
+                'epoch_number': epoch + 1,
+                'epoch_complete': epoch_complete,
+                'global_step': global_step,
+                'steps_this_epoch': epoch_steps,
+                'expected_steps_full_epoch': len(train_loader),
+                'optimizer_step': optimizer_step,
+                'optimizer_updates_this_epoch': epoch_optimizer_steps,
+                'samples_seen_global_this_epoch': epoch_steps * args.batch_per_gpu * world,
+                'elapsed_sec': epoch_elapsed,
+                'best_val_loss': best_val,
+                'early_stopping_bad_epochs': bad_epochs,
+                'early_stopped': should_stop,
+                'train_loss': train_m['loss'],
+                'train_bpp': train_m['bpp'],
+                'train_feature_mse': train_m['feature_mse'],
+                'train_psnr': train_m['psnr'],
+                'val_loss': val_m['loss'],
+                'val_bpp': val_m['bpp'],
+                'val_feature_mse': val_m['feature_mse'],
+                'val_psnr': val_m['psnr'],
+            }
+            csv_exists = history_csv_path.exists() and history_csv_path.stat().st_size > 0
+            with open(history_csv_path, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=list(flat.keys()))
+                if not csv_exists:
+                    writer.writeheader()
+                writer.writerow(flat)
 
-                if will_step:
-                    if micro_in_window < args.accumulation_steps:
-                        correction = args.accumulation_steps / micro_in_window
-                        for parameter in trainable_parameters:
-                            if parameter.grad is not None:
-                                parameter.grad.mul_(correction)
-                    dmc_norm = parameter_grad_norm(dmc_parameters)
-                    frontend_norm = parameter_grad_norm(frontend_parameters)
-                    total_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                        trainable_parameters,
-                        args.grad_clip,
-                        error_if_nonfinite=False,
-                    )
-                    gradients_finite = global_boolean(
-                        bool(torch.isfinite(total_norm_tensor)), context
-                    )
-                    if gradients_finite:
-                        optimizer.step()
-                        optimizer_steps += 1
-                        total_norm = float(total_norm_tensor)
-                        grad_norms.append(total_norm)
-                        dmc_grad_norms.append(dmc_norm)
-                        frontend_grad_norms.append(frontend_norm)
-                        if (
-                            context.is_main
-                            and logger is not None
-                            and optimizer_steps % args.log_every == 0
-                        ):
-                            logger.log_batch(
-                                {
-                                    "epoch": epoch,
-                                    "batch_index": batch_index,
-                                    "optimizer_step": optimizer_steps,
-                                    "active_num_frames": active_num_frames,
-                                    "base_qp": base_qp,
-                                    "lambda_feature": lambda_feature,
-                                    "loss": float(details["total_loss"].detach()),
-                                    "estimated_bpp": float(details["estimated_bpp"].detach()),
-                                    "feature_mse": float(details["feature_mse"].detach()),
-                                    "rgb_psnr": float(details["rgb_psnr"].detach()),
-                                    "grad_norm_pre_clip": total_norm,
-                                    "dmc_grad_norm": dmc_norm,
-                                    "frontend_grad_norm": frontend_norm,
-                                }
-                            )
-                    else:
-                        skipped_batches += micro_in_window
-                    optimizer.zero_grad(set_to_none=True)
-                    micro_in_window = 0
+            epoch_json = epoch_metrics_dir / f'epoch_{epoch + 1:02d}.json'
+            epoch_json.write_text(json.dumps(rec, indent=2), encoding='utf-8')
+            epoch_plot = epoch_plots_dir / f'epoch_{epoch + 1:02d}_loss_bpp_feature_mse.png'
+            save_epoch_plot(history_path, epoch_plot)
 
-                progress.set_postfix(
-                    loss=f"{float(details['total_loss'].detach()):.4f}",
-                    bpp=f"{float(details['estimated_bpp'].detach()):.4f}",
-                    qp=base_qp,
+            if experiment is not None:
+                experiment.log_metrics({
+                    'train/loss': train_m['loss'],
+                    'train/bpp': train_m['bpp'],
+                    'train/feature_mse': train_m['feature_mse'],
+                    'train/psnr': train_m['psnr'],
+                    'val/loss': val_m['loss'],
+                    'val/bpp': val_m['bpp'],
+                    'val/feature_mse': val_m['feature_mse'],
+                    'val/psnr': val_m['psnr'],
+                    'early_stopping/best_val_loss': best_val,
+                    'early_stopping/bad_epochs': bad_epochs,
+                }, step=epoch + 1)
+                experiment.log_image(
+                    image_data=str(epoch_plot),
+                    name='training_curves.png',
+                    step=epoch + 1,
                 )
-                progress.update(1)
-            progress.close()
 
-            train_metrics = reduce_metrics(metric_sums, valid_batches, context)
-            skipped_tensor = torch.tensor(skipped_batches, device=context.device)
-            if context.enabled:
-                # Invalidity is synchronized before backward, so every rank
-                # skips the same logical batch; do not multiply by world size.
-                dist.all_reduce(skipped_tensor, op=dist.ReduceOp.MAX)
-            skipped_total = int(skipped_tensor.item())
-            if context.enabled:
-                dist.barrier()
+            print('EPOCH SUMMARY:', json.dumps(rec), flush=True)
+            print('SAVED EPOCH METRICS:', epoch_json, flush=True)
+            print('SAVED EPOCH PLOT:', epoch_plot, flush=True)
 
-            validation = None
-            should_validate = (
-                validation_loader is not None
-                and (epoch % args.validate_every == 0 or epoch == args.epochs)
-            )
-            if context.is_main and should_validate:
-                if map_detector is not None:
-                    install_cloned_frontend(
-                        map_detector,
-                        system.objective.cloned_frontend_state_dict(),
-                        system.objective.cloned_frontend_last_layer,
-                    )
-                validation = validate(
-                    system,
-                    validation_loader,
-                    args,
-                    context.device,
-                    map_detector=map_detector,
-                )
-            if context.enabled:
-                dist.barrier()
-
-            epoch_dmc_lr = next(
-                group["lr"] for group in optimizer.param_groups if group["source"] == "dmc"
-            )
-            epoch_frontend_lr = next(
-                (
-                    group["lr"]
-                    for group in optimizer.param_groups
-                    if group["source"] == "cloned_frontend"
-                ),
-                0.0,
-            )
-            scheduler.step()
-            rng_states = gather_rng_states(context)
-            epoch_seconds = time.perf_counter() - epoch_start
-            if context.is_main:
-                proxy_score = (
-                    validation.proxy_score
-                    if validation is not None
-                    else float(train_metrics["total_loss"])
-                )
-                improved = validation is not None and proxy_score < best_proxy_score
-                if improved:
-                    best_proxy_score = proxy_score
-                improved_map = (
-                    validation is not None
-                    and validation.map5095 is not None
-                    and validation.map5095 > best_map5095
-                )
-                if improved_map:
-                    best_map5095 = float(validation.map5095)
-                peak_memory = (
-                    torch.cuda.max_memory_allocated(context.device) / 2**20
-                    if context.device.type == "cuda"
-                    else 0.0
-                )
-                epoch_metadata = {
-                    "epoch": epoch,
-                    "active_num_frames": active_num_frames,
-                    "optimizer_steps": optimizer_steps,
-                    "dmc_learning_rate": epoch_dmc_lr,
-                    "frontend_learning_rate": epoch_frontend_lr,
-                    "proxy_score": proxy_score,
-                    "grad_norm": sum(grad_norms) / len(grad_norms) if grad_norms else 0.0,
-                    "dmc_grad_norm": (
-                        sum(dmc_grad_norms) / len(dmc_grad_norms) if dmc_grad_norms else 0.0
-                    ),
-                    "frontend_grad_norm": (
-                        sum(frontend_grad_norms) / len(frontend_grad_norms)
-                        if frontend_grad_norms
-                        else 0.0
-                    ),
-                    "skipped_batches": skipped_total,
-                    "epoch_seconds": epoch_seconds,
-                    "gpu_peak_memory_mib": peak_memory,
-                }
-                assert logger is not None
-                logger.log_epoch(epoch_metadata, train_metrics, validation)
-                save_checkpoint(
-                    latest_path,
-                    epoch,
-                    system,
-                    optimizer,
-                    scheduler,
-                    args,
-                    train_metrics,
-                    validation,
-                    best_proxy_score,
-                    best_map5095,
-                    optimizer_steps,
-                    rng_states,
-                    logger.history,
-                )
-                if improved:
-                    copy_checkpoint(latest_path, checkpoint_dir / "best_proxy.pt")
-                if improved_map:
-                    copy_checkpoint(latest_path, checkpoint_dir / "best_map.pt")
-                if args.save_every and epoch % args.save_every == 0:
-                    copy_checkpoint(latest_path, checkpoint_dir / f"epoch_{epoch}.pt")
-                    prune_periodic_checkpoints(checkpoint_dir, args.keep_periodic_checkpoints)
+            core = system.module
+            obj = {
+                'p_net': core.p_net.state_dict(),
+                'student_front': core.student_front.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'scaler': scaler.state_dict(),
+                'epoch': epoch,
+                'epoch_complete': epoch_complete,
+                'global_step': global_step,
+                'optimizer_step': optimizer_step,
+                'best_val': best_val,
+                'bad_epochs': bad_epochs,
+                'early_stopped': should_stop,
+                'schema_version': 7,
+                'lambda_task': None,
+                'trainable_components': ['dcvc_rt_dmc', 'yolo_cloned_frontend'],
+                'frozen_components': ['dmci', 'yolo_teacher', 'yolo_backend'],
+                'feature_objective': {
+                    'task_model': 'yolov5s',
+                    'cloned_frontend_last_layer': 4,
+                    'layer_indices': [4],
+                },
+                'hierarchical_qp': True,
+                'hierarchical_qp_offsets': list(QP_OFFSETS),
+                'hierarchical_distortion_weights': list(DISTORTION_WEIGHTS),
+                'lambda_range': [args.lambda_min, args.lambda_max],
+                'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
+                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_offsets': list(QP_OFFSETS),
+                'distortion_weights': list(DISTORTION_WEIGHTS),
+                'args': vars(args),
+            }
+            torch.save(obj, out_dir/'last.pth.tar')
+            if improved:
+                torch.save(obj, out_dir/'best.pth.tar')
+                print('Saved new best:', best_val, flush=True)
+            if should_stop:
                 print(
-                    f"epoch {epoch}: loss={train_metrics['total_loss']:.6f}, "
-                    f"bpp={train_metrics['estimated_bpp']:.6f}, "
-                    f"feature={train_metrics['feature_mse']:.6f}, "
-                    f"rgb_psnr={train_metrics['rgb_psnr']:.3f}, "
-                    f"proxy={proxy_score:.6f}, "
-                    f"map5095={validation.map5095 if validation else None}, "
-                    f"skipped={skipped_total}"
+                    f'EARLY STOP: val loss did not improve by '
+                    f'{args.early_stopping_min_delta:g} for '
+                    f'{args.early_stopping_patience} epochs.',
+                    flush=True,
                 )
-                if validation is not None:
-                    for qp, metrics in validation.by_qp.items():
-                        print(
-                            f"  val qp={qp}: bpp={metrics['estimated_bpp']:.6f}, "
-                            f"feature={metrics['feature_mse']:.6f}, "
-                            f"rgb_psnr={metrics['rgb_psnr']:.3f}, "
-                            f"map5095={metrics.get('map5095')}"
-                        )
-                if context.device.type == "cuda":
-                    torch.cuda.reset_peak_memory_stats(context.device)
-            if context.enabled:
-                # Rank 0 can spend noticeable time writing a large atomic
-                # checkpoint. Keep all ranks aligned before the next epoch or
-                # process-group teardown.
-                dist.barrier()
-    finally:
-        if logger is not None:
-            logger.close()
-        cleanup_distributed(context)
+
+        stop_flag = torch.tensor(
+            1 if is_main() and should_stop else 0,
+            device=device,
+            dtype=torch.int32,
+        )
+        dist.broadcast(stop_flag, 0)
+        dist.barrier()
+        if stop_flag.item() or (args.max_steps and global_step >= args.max_steps):
+            break
+
+    if experiment is not None:
+        experiment.end()
+    cleanup()
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--training-stage", choices=("vimeo7", "reds8"), default="vimeo7")
-    parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--train-list")
-    parser.add_argument("--val-dir")
-    parser.add_argument("--val-list")
-    parser.add_argument("--image-checkpoint", required=True)
-    parser.add_argument("--video-init")
-    parser.add_argument("--resume")
-    parser.add_argument("--checkpoint-dir", default="checkpoints/vcm_vimeo7")
-    parser.add_argument("--epochs", type=int, default=15)
-    parser.add_argument(
-        "--batch-size-per-gpu",
-        "--batch-size",
-        dest="batch_size_per_gpu",
-        type=int,
-        default=1,
-    )
-    parser.add_argument("--accumulation-steps", type=int, default=4)
-    parser.add_argument(
-        "--tbptt-steps",
-        type=int,
-        default=0,
-        help="0 keeps the complete temporal graph; use 2 or 3 only if memory requires truncation",
-    )
-    parser.add_argument("--crop-size", type=int, default=256)
-    parser.add_argument(
-        "--crop-mode",
-        choices=("random", "auto", "object", "motion"),
-        default="random",
-        help=(
-            "Stage-2 recommendation: auto uses MOT GT boxes when available, "
-            "otherwise temporal-motion crops"
-        ),
-    )
-    parser.add_argument(
-        "--aware-crop-probability",
-        type=float,
-        default=0.8,
-        help="Fraction of training samples using object/motion-aware crop",
-    )
-    parser.add_argument("--samples-per-sequence", type=int, default=1)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--learning-rate", type=float, default=1e-5)
-    parser.add_argument("--frontend-learning-rate", type=float, default=1e-6)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--lr-milestones", type=int, nargs="+", default=(8, 12))
-    parser.add_argument("--lr-gamma", type=float, default=0.2)
-    parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--lambda-min", type=float, default=1.0)
-    parser.add_argument("--lambda-max", type=float, default=768.0)
-    parser.add_argument(
-        "--lambda-scale",
-        type=float,
-        default=0.006,
-        help=(
-            "Feature-loss calibration multiplier; rerun the 0.003/0.006/0.01 "
-            "pilot for the selected feature topology before the final run"
-        ),
-    )
-    parser.add_argument(
-        "--vimeo-curriculum-frames",
-        type=int,
-        nargs="+",
-        default=DEFAULT_CURRICULUM_FRAMES,
-    )
-    parser.add_argument(
-        "--vimeo-curriculum-start-epochs",
-        type=int,
-        nargs="+",
-        default=DEFAULT_CURRICULUM_START_EPOCHS,
-    )
-    parser.add_argument(
-        "--validation-qps",
-        type=int,
-        nargs=4,
-        default=DEFAULT_VALIDATION_QPS,
-        metavar=("QP1", "QP2", "QP3", "QP4"),
-    )
-    parser.add_argument("--validate-every", type=int, default=1)
-    parser.add_argument("--max-validation-batches", type=int, default=25)
-    parser.add_argument(
-        "--validation-samples-per-sequence",
-        type=int,
-        default=4,
-        help="Deterministic clips spread from start to end of each validation video",
-    )
-    parser.add_argument(
-        "--select-checkpoint-by-map",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Create best_map.pt from mean validation mAP@[.5:.95] over four QPs",
-    )
-    parser.add_argument("--map-detector-size", type=int, default=640)
-    parser.add_argument("--map-confidence-threshold", type=float, default=0.001)
-    parser.add_argument("--map-nms-iou-threshold", type=float, default=0.6)
-    parser.add_argument("--map-max-detections", type=int, default=300)
-    parser.add_argument("--max-batches", type=int)
-    parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--keep-periodic-checkpoints", type=int, default=3)
-    parser.add_argument("--log-every", type=int, default=50)
-    parser.add_argument("--task-model", default="yolov5s")
-    parser.add_argument("--yolov5-repo")
-    parser.add_argument("--yolov5-weights")
-    parser.add_argument(
-        "--feature-layer-indices",
-        type=int,
-        nargs="+",
-        default=DEFAULT_FEATURE_LAYER_INDICES,
-    )
-    parser.add_argument(
-        "--cloned-frontend-last-layer",
-        type=int,
-        default=DEFAULT_CLONED_FRONTEND_LAST_LAYER,
-        help="Keep 4 for the five-layer Learned Scalable front-end protocol",
-    )
-    parser.add_argument("--feature-layer-weights", type=float, nargs="+")
-    parser.add_argument(
-        "--train-cloned-frontend",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--deterministic", action="store_true")
-    return parser.parse_args()
-
-
-if __name__ == "__main__":
-    run_training(parse_args())
+if __name__ == '__main__':
+    main()

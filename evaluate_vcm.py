@@ -69,10 +69,13 @@ def load_codec_checkpoint(model, path: str | Path, state_key: str | None = None)
     """Load official or project checkpoint weights and return its metadata."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(checkpoint, dict):
-        state = checkpoint.get(
-            state_key or "dmc_state_dict",
-            checkpoint.get("model_state_dict", checkpoint.get("state_dict", checkpoint)),
+        keys = (state_key,) if state_key else (
+            "dmc_state_dict",
+            "p_net",
+            "model_state_dict",
+            "state_dict",
         )
+        state = next((checkpoint[key] for key in keys if key in checkpoint), checkpoint)
     else:
         state = checkpoint
     model.load_state_dict(
@@ -473,10 +476,15 @@ def evaluate_codec(args: argparse.Namespace) -> None:
         image_model.half()
         model.half()
 
+    feature_objective = checkpoint.get("feature_objective", {})
+    cloned_frontend_state = checkpoint.get(
+        "cloned_frontend_state_dict", checkpoint.get("student_front")
+    )
     detector = load_yolov5(
         args.task_model,
         repository=args.yolov5_repo,
         weights=args.yolov5_weights,
+        autoshape=cloned_frontend_state is None,
     )
     detector_metadata = detector_config(
         args.task_model,
@@ -486,8 +494,6 @@ def evaluate_codec(args: argparse.Namespace) -> None:
         args.max_detections,
         args.yolov5_weights,
     )
-    feature_objective = checkpoint.get("feature_objective", {})
-    cloned_frontend_state = checkpoint.get("cloned_frontend_state_dict")
     if cloned_frontend_state is not None:
         trained_task_model = feature_objective.get("task_model")
         if trained_task_model is not None and trained_task_model != args.task_model:
@@ -517,7 +523,7 @@ def evaluate_codec(args: argparse.Namespace) -> None:
                 int(key.split(".", 1)[0]) for key in cloned_frontend_state
             )
         last_frontend_layer = int(last_frontend_layer)
-        install_cloned_frontend(
+        detector = install_cloned_frontend(
             detector,
             cloned_frontend_state,
             last_frontend_layer,

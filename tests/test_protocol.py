@@ -14,6 +14,7 @@ except ModuleNotFoundError as error:  # Local packaging environments may omit CU
 from evaluate_hevc import raw_frame_bytes, x265_profile
 from evaluate_vcm import (
     container_bits_by_frame,
+    load_codec_checkpoint,
     temporal_bin_name,
     use_two_entropy_coders,
 )
@@ -30,7 +31,7 @@ from src.models.yolov5_extractor import (
 from src.utils.evaluation_protocol import state_dict_sha256
 from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
 from src.utils.vcm_bitstream import VCMSequenceReader, VCMSequenceWriter
-from train_vcm_final import get_epoch_num_frames, interpolate_lambda
+from train_vcm_final import lambda_for_qp
 
 
 class ColourTransformTests(unittest.TestCase):
@@ -59,22 +60,29 @@ class TrainingProtocolTests(unittest.TestCase):
         self.assertEqual(63 + max(QP_OFFSETS), 71)
 
     def test_lambda_endpoints(self):
-        self.assertAlmostEqual(interpolate_lambda(0, 1.0, 768.0, 0.006), 0.006)
-        self.assertAlmostEqual(interpolate_lambda(63, 1.0, 768.0, 0.006), 4.608)
-        middle = interpolate_lambda(21, 1.0, 768.0, 0.006)
-        self.assertGreater(middle, 0.006)
-        self.assertLess(middle, 4.608)
-
-    def test_fifteen_epoch_curriculum(self):
         args = Namespace(
-            training_stage="vimeo7",
-            vimeo_curriculum_frames=(3, 5, 7),
-            vimeo_curriculum_start_epochs=(1, 3, 6),
+            qp_min=0,
+            qp_max=63,
+            lambda_min=1.0,
+            lambda_max=64.0,
         )
-        self.assertEqual(get_epoch_num_frames(args, 1), 3)
-        self.assertEqual(get_epoch_num_frames(args, 3), 5)
-        self.assertEqual(get_epoch_num_frames(args, 6), 7)
-        self.assertEqual(get_epoch_num_frames(args, 15), 7)
+        self.assertAlmostEqual(lambda_for_qp(0, args), 1.0)
+        self.assertAlmostEqual(lambda_for_qp(21, args), 4.0)
+        self.assertAlmostEqual(lambda_for_qp(42, args), 16.0)
+        self.assertAlmostEqual(lambda_for_qp(63, args), 64.0)
+
+    def test_evaluator_loads_uniform_trainer_checkpoint_schema(self):
+        model = torch.nn.Linear(2, 1)
+        expected = {key: value.clone() for key, value in model.state_dict().items()}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "checkpoint.pth.tar"
+            torch.save({"p_net": expected, "student_front": {}}, path)
+            for parameter in model.parameters():
+                parameter.data.zero_()
+            metadata = load_codec_checkpoint(model, path)
+        self.assertIn("student_front", metadata)
+        for key, value in model.state_dict().items():
+            self.assertTrue(torch.equal(value, expected[key]))
 
     def test_gaussian_rate_uses_coder_scale_bounds(self):
         encoder = GaussianEncoder()

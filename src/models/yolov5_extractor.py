@@ -44,6 +44,7 @@ def load_yolov5(
     model_name: str = "yolov5s",
     repository: str | Path | None = None,
     weights: str | Path | None = None,
+    autoshape: bool = True,
 ):
     """Load pinned YOLOv5 v7 online or from Kaggle/local files."""
     repository_path = Path(repository).expanduser() if repository else None
@@ -66,6 +67,7 @@ def load_yolov5(
     }
     if weights_path is not None:
         load_kwargs["path"] = str(weights_path)
+        load_kwargs["autoshape"] = bool(autoshape)
     else:
         load_kwargs["pretrained"] = True
 
@@ -259,7 +261,10 @@ def install_cloned_frontend(
         raise ValueError(
             "last_frontend_layer must be 4 for the five-layer front-end protocol"
         )
-    layers = list(detector.model.model.model.children())
+    detection_model = detector
+    while not isinstance(getattr(detection_model, "model", None), nn.Sequential):
+        detection_model = detection_model.model
+    layers = list(detection_model.model.children())
     if last_frontend_layer >= len(layers):
         raise ValueError(
             f"YOLOv5 detector has only {len(layers)} layers, but cloned front "
@@ -270,6 +275,8 @@ def install_cloned_frontend(
     prefix.eval()
     for parameter in prefix.parameters():
         parameter.requires_grad_(False)
+    if not hasattr(detector, "conf"):
+        detector = detection_model.autoshape()
     return detector
 
 
