@@ -23,7 +23,13 @@ from src.models.entropy_models import BitEstimator, GaussianEncoder
 from src.utils.evaluation_protocol import state_dict_sha256
 from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
 from src.utils.vcm_bitstream import VCMSequenceReader, VCMSequenceWriter
-from train_vcm_final import METRIC_KEYS, QP_OFFSETS, lambda_for_qp, validate_qp_grid
+from train_vcm_final import (
+    METRIC_KEYS,
+    QP_OFFSETS,
+    get_state_dict,
+    lambda_for_qp,
+    validate_qp_grid,
+)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -49,6 +55,14 @@ class ProtocolTests(unittest.TestCase):
         args = Namespace(qp_min=0, qp_max=63, lambda_min=1.0, lambda_max=64.0)
         for qp, expected in ((0, 1.0), (21, 4.0), (42, 16.0), (63, 64.0)):
             self.assertAlmostEqual(lambda_for_qp(qp, args), expected)
+
+    def test_trainer_loads_wrapped_prefixed_pretrained_state_dict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'pretrained.pth.tar'
+            torch.save({'state_dict': {'module.weight': torch.ones(1)}}, path)
+            state = get_state_dict(path)
+        self.assertEqual(list(state), ['weight'])
+        self.assertTrue(torch.equal(state['weight'], torch.ones(1)))
 
     @patch('train_vcm_final.is_main', return_value=False)
     @patch('train_vcm_final.validate')

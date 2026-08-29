@@ -21,6 +21,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 from torch.utils.data import Dataset, DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
@@ -107,6 +108,16 @@ def synchronized_random_qp(args, device):
     value = torch.tensor(qp, device=device)
     dist.broadcast(value, 0)
     return int(value.item())
+
+
+def get_state_dict(checkpoint_path):
+    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
+    if 'state_dict' in checkpoint:
+        checkpoint = checkpoint['state_dict']
+    if 'net' in checkpoint:
+        checkpoint = checkpoint['net']
+    consume_prefix_in_state_dict_if_present(checkpoint, prefix='module.')
+    return checkpoint
 
 
 class VimeoSeptuplet(Dataset):
@@ -523,10 +534,9 @@ def main():
     rank, world, local_rank, device = setup_ddp(args.seed)
 
     sys.path.insert(0, args.dcvc_rt)
-    global DMC, DMCI, get_state_dict, rgb2ycbcr, ycbcr2rgb
+    global DMC, DMCI, rgb2ycbcr, ycbcr2rgb
     from src.models.video_model import DMC
     from src.models.image_model import DMCI
-    from src.utils.common import get_state_dict
     from src.utils.transforms import rgb2ycbcr, ycbcr2rgb
 
     out_dir = Path(args.output_dir)
