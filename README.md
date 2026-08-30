@@ -170,13 +170,18 @@ python evaluate_vcm.py --mode codec \
 The primary report is `mAP@[0.5:0.95]` versus actual BPP. BD-rate must be
 computed only over the common quality interval without extrapolation.
 
-## L experiment: ultra-low-rate coverage
+## Controlled lambda-calibration pilot
 
-The L ablation starts clean from the same official DCVC-RT pretrained weights;
-it does not resume a U/S/epoch-14 checkpoint. It keeps the codec and evaluation
-protocol unchanged, lowers only the lambda endpoint to `0.5`, and uses static
-three-band base-QP sampling. This is an experiment, not a claim that low-rate
-coverage improves until actual `BPP@QP0` is below the U reference.
+The fixed-QP diagnostic at the U proxy-best Epoch 14 measured validation
+`(lambda*wD)/R` ratios `0.618, 0.606, 0.719, 1.010` at QPs
+`0, 21, 42, 63`. Rate therefore does not dominate the loss under the stated
+`<0.1` criterion. The former clean `0.5-64` L run is deferred.
+
+The next controlled pilot changes only the lambda endpoints. First-order
+calibration toward endpoint ratios `0.5` and `2.0` gives approximately
+`0.81-126.7`, rounded to `0.8-128`. Fine-tune from the U Epoch-14 proxy-best
+for eight epochs; keep uniform sampling, optimizer, learning rates, data,
+batch size, architecture, GOP, and validation protocol unchanged.
 
 ```bash
 torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
@@ -184,18 +189,18 @@ torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
   --image_ckpt /weights/cvpr2025_image.pth.tar \
   --video_ckpt /weights/cvpr2025_video.pth.tar \
   --yolo_repo /opt/yolov5 --yolo_weights /weights/yolov5s.pt \
-  --output_dir /output/l_clean_three_band_lambda_0_5_64_30epoch \
-  --epochs 30 --early_stopping_patience 0 --save_every 1 \
-  --lambda_min 0.5 --lambda_max 64 \
-  --qp_min 0 --qp_max 63 --qp_sampling three_band \
+  --output_dir /output/a_pilot_u14_lambda_0_8_128_8epoch \
+  --model_ckpt /weights/u_proxy_best_epoch14.pth.tar \
+  --epochs 8 --early_stopping_patience 0 --save_every 1 \
+  --lambda_min 0.8 --lambda_max 128 \
+  --qp_min 0 --qp_max 63 --qp_sampling uniform \
   --p_frames 6 --crop_size 256 \
   --batch_per_gpu 2 --grad_accum 1 \
   --lr_video 1e-6 --lr_yolo 1e-6 \
-  --max_val_samples 100 --val_qps 0,8,48,63
+  --max_val_samples 100 --val_qps 0,21,42,63
 ```
 
-`three_band` samples `[0,8]`, `[9,32]`, and `[33,63]` with probabilities
-`0.25`, `0.40`, and `0.35`. Rank 0 samples one base QP and broadcasts it to all
-DDP ranks. `sampler_10000_check.json` verifies the distribution before train.
-Every complete epoch is saved under `checkpoints/` with optimizer, AMP scaler,
-RNG state, histograms, lambda metadata, and global/optimizer steps.
+This is an endpoint-expansion pilot, not evidence that the original lambda
+scale was wrong. Keep it only if dense actual-bitstream RD-mAP validation shows
+a wider Pareto span without worse BD performance. Do not add entropy learning-
+rate splitting or stratified sampling until this isolated change is measured.
