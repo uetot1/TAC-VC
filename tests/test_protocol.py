@@ -28,6 +28,7 @@ from train_vcm_final import (
     QP_OFFSETS,
     get_state_dict,
     lambda_for_qp,
+    sampler_check,
     validate_qp_grid,
 )
 
@@ -55,6 +56,18 @@ class ProtocolTests(unittest.TestCase):
         args = Namespace(qp_min=0, qp_max=63, lambda_min=1.0, lambda_max=64.0)
         for qp, expected in ((0, 1.0), (21, 4.0), (42, 16.0), (63, 64.0)):
             self.assertAlmostEqual(lambda_for_qp(qp, args), expected)
+
+    def test_three_band_sampler_matches_requested_probabilities(self):
+        args = Namespace(
+            qp_min=0, qp_max=63, qp_sampling='three_band', seed=1234,
+            lambda_min=0.5, lambda_max=64.0,
+        )
+        check = sampler_check(args, sample_count=10000)
+        self.assertEqual(sum(check['base_qp_counts']), 10000)
+        for band in check['observed_bands']:
+            self.assertLess(abs(band['observed'] - band['expected']), 0.03)
+        self.assertAlmostEqual(lambda_for_qp(0, args), 0.5)
+        self.assertAlmostEqual(lambda_for_qp(63, args), 64.0)
 
     def test_trainer_loads_wrapped_prefixed_pretrained_state_dict(self):
         with tempfile.TemporaryDirectory() as directory:

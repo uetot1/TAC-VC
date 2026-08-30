@@ -50,6 +50,8 @@ def parse_args():
     p.add_argument('--num_workers', type=int, default=2)
     p.add_argument('--qp_min', type=int, default=0)
     p.add_argument('--qp_max', type=int, default=63)
+    p.add_argument('--qp_sampling', choices=('uniform', 'three_band'), default='uniform')
+    p.add_argument('--save_every', type=int, default=0)
     p.add_argument('--grad_clip', type=float, default=1.0)
     p.add_argument('--amp', type=int, default=1)
     p.add_argument('--seed', type=int, default=1234)
@@ -92,6 +94,7 @@ def cleanup():
 
 QP_OFFSETS = (0, 8, 0, 4, 0, 4, 0, 4)
 DISTORTION_WEIGHTS = (0.5, 1.2, 0.5, 0.9)
+THREE_BAND_SAMPLING = ((0, 8, 0.25), (9, 32, 0.40), (33, 63, 0.35))
 METRIC_KEYS = ('loss', 'bpp', 'feature_mse', 'weighted_feature_mse',
                'lambda_distortion', 'psnr')
 
@@ -103,8 +106,60 @@ def lambda_for_qp(qp, args):
     return args.lambda_min * (args.lambda_max / args.lambda_min) ** position
 
 
+def sample_base_qp(args, rng=random):
+    if args.qp_sampling == 'uniform':
+        return rng.randint(args.qp_min, args.qp_max)
+    value = rng.random()
+    cumulative = 0.0
+    for low, high, probability in THREE_BAND_SAMPLING:
+        cumulative += probability
+        if value < cumulative:
+            return rng.randint(low, high)
+    return rng.randint(THREE_BAND_SAMPLING[-1][0], THREE_BAND_SAMPLING[-1][1])
+
+
+def sampling_config(args):
+    if args.qp_sampling == 'uniform':
+        return {'strategy': 'uniform', 'range': [args.qp_min, args.qp_max]}
+    return {
+        'strategy': 'three_band',
+        'bands': [
+            {'range': [low, high], 'probability': probability}
+            for low, high, probability in THREE_BAND_SAMPLING
+        ],
+    }
+
+
+def qp_band_name(qp):
+    for low, high, _ in THREE_BAND_SAMPLING:
+        if low <= qp <= high:
+            return f'{low}_{high}'
+    raise ValueError(f'QP {qp} is outside the three configured bands')
+
+
+def sampler_check(args, sample_count=10000):
+    rng = random.Random(args.seed)
+    counts = [0] * (args.qp_max + 1)
+    for _ in range(sample_count):
+        counts[sample_base_qp(args, rng)] += 1
+    result = {
+        'sample_count': sample_count,
+        'base_qp_counts': counts,
+        'sampling_config': sampling_config(args),
+    }
+    if args.qp_sampling == 'three_band':
+        observed = []
+        for low, high, expected in THREE_BAND_SAMPLING:
+            probability = sum(counts[low:high + 1]) / sample_count
+            observed.append({'range': [low, high], 'expected': expected, 'observed': probability})
+            if abs(probability - expected) > 0.03:
+                raise RuntimeError(f'Three-band sampler check failed: {observed}')
+        result['observed_bands'] = observed
+    return result
+
+
 def synchronized_random_qp(args, device):
-    qp = random.randint(args.qp_min, args.qp_max) if is_main() else 0
+    qp = sample_base_qp(args) if is_main() else 0
     value = torch.tensor(qp, device=device)
     dist.broadcast(value, 0)
     return int(value.item())
@@ -376,6 +431,12 @@ def reduce_metrics(sums, count, device):
     return metrics
 
 
+def reduce_histogram(counts, device):
+    values = torch.tensor(counts, device=device, dtype=torch.int64)
+    dist.all_reduce(values, op=dist.ReduceOp.SUM)
+    return [int(value) for value in values.cpu().tolist()]
+
+
 def make_loaders(args, rank, world):
     train_ds = VimeoSeptuplet(args.vimeo_root, 'train', args.crop_size, args.p_frames,
                               args.max_train_samples)
@@ -528,6 +589,10 @@ def main():
         raise ValueError('QP range must satisfy 0 <= qp_min < qp_max <= 63')
     if not 0 < args.lambda_min < args.lambda_max:
         raise ValueError('Lambda range must satisfy 0 < lambda_min < lambda_max')
+    if args.save_every < 0:
+        raise ValueError('save_every must be non-negative')
+    if args.qp_sampling == 'three_band' and (args.qp_min, args.qp_max) != (0, 63):
+        raise ValueError('three_band sampling requires qp_min=0 and qp_max=63')
     val_qps = list(dict.fromkeys(int(x) for x in args.val_qps.split(',') if x.strip()))
     if not val_qps or any(qp < args.qp_min or qp > args.qp_max for qp in val_qps):
         raise ValueError('val_qps must contain QPs inside the configured training range')
@@ -543,6 +608,11 @@ def main():
     if is_main():
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir/'config.json').write_text(json.dumps(vars(args), indent=2))
+        check = sampler_check(args)
+        (out_dir/'sampler_10000_check.json').write_text(
+            json.dumps(check, indent=2), encoding='utf-8'
+        )
+        print('SAMPLER 10000 CHECK:', json.dumps(check), flush=True)
 
     experiment = None
     if is_main() and args.comet:
@@ -594,6 +664,19 @@ def main():
                 raise RuntimeError('Resume checkpoint uses different hierarchical QP offsets')
             if tuple(resume_obj.get('distortion_weights', ())) != DISTORTION_WEIGHTS:
                 raise RuntimeError('Resume checkpoint uses different distortion weights')
+            saved_sampling = resume_obj.get('sampling_config', {})
+            saved_strategy = saved_sampling.get('strategy')
+            if saved_strategy is None:
+                legacy_sampling = resume_obj.get('qp_sampling', ())
+                saved_strategy = (
+                    legacy_sampling[0]
+                    if legacy_sampling and isinstance(legacy_sampling[0], str)
+                    else 'uniform'
+                )
+            if saved_strategy != args.qp_sampling:
+                raise RuntimeError(
+                    f'Resume checkpoint sampling is {saved_strategy}, requested {args.qp_sampling}'
+                )
             if not bool(resume_obj.get('epoch_complete', False)):
                 raise RuntimeError(
                     'Refusing to resume a legacy/partial checkpoint because epoch_complete=True '
@@ -682,19 +765,39 @@ def main():
     if args.resume and resume_obj is not None:
         if 'optimizer' in resume_obj: optimizer.load_state_dict(resume_obj['optimizer'])
         if 'scaler' in resume_obj: scaler.load_state_dict(resume_obj['scaler'])
+        rank_states = resume_obj.get('rng_states_by_rank')
+        if rank_states and len(rank_states) != world:
+            raise RuntimeError('Resume requires the same DDP world size used by the checkpoint')
+        rng_state = rank_states[rank] if rank_states else resume_obj.get('rng_state')
+        if rng_state:
+            random.setstate(rng_state['python'])
+            np.random.set_state(rng_state['numpy'])
+            torch.set_rng_state(rng_state['torch_cpu'])
+            torch.cuda.set_rng_state_all(rng_state['torch_cuda'])
 
     history_path = out_dir/'history.jsonl'
     history_csv_path = out_dir/'history.csv'
     qp_diagnostics_csv_path = out_dir/'qp_diagnostics.csv'
     epoch_metrics_dir = out_dir/'epoch_metrics'
     epoch_plots_dir = out_dir/'epoch_plots'
+    checkpoints_dir = out_dir/'checkpoints'
 
     global_step = int(resume_obj.get('global_step', 0)) if (args.resume and resume_obj is not None) else 0
     optimizer_step = int(resume_obj.get('optimizer_step', 0)) if (args.resume and resume_obj is not None) else 0
+    cumulative_base_qp_histogram = list(
+        resume_obj.get('cumulative_base_qp_histogram', [0] * (args.qp_max + 1))
+        if (args.resume and resume_obj is not None) else [0] * (args.qp_max + 1)
+    )
+    cumulative_effective_qp_histogram = list(
+        resume_obj.get('cumulative_effective_qp_histogram', [0] * 72)
+        if (args.resume and resume_obj is not None) else [0] * 72
+    )
 
     if is_main():
         epoch_metrics_dir.mkdir(parents=True, exist_ok=True)
         epoch_plots_dir.mkdir(parents=True, exist_ok=True)
+        if args.save_every:
+            checkpoints_dir.mkdir(parents=True, exist_ok=True)
         if not args.resume:
             # Fresh run: never append to stale histories from an older experiment.
             history_path.write_text('', encoding='utf-8')
@@ -715,9 +818,15 @@ def main():
         sums = empty_metric_sums()
         train_qp_sums = {qp: empty_metric_sums() for qp in val_qps}
         train_qp_counts = {qp: 0 for qp in val_qps}
+        train_band_sums = {qp_band_name(low): empty_metric_sums()
+                           for low, _, _ in THREE_BAND_SAMPLING}
+        train_band_counts = {name: 0 for name in train_band_sums}
+        base_qp_histogram = [0] * (args.qp_max + 1)
+        effective_qp_histogram = [0] * 72
         count = 0
         epoch_steps = 0
         epoch_optimizer_steps = 0
+        gradient_norm_sum = 0.0
         epoch_start_time = time.time()
         should_stop = False
 
@@ -740,7 +849,8 @@ def main():
 
             if do_step:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(system.parameters(), args.grad_clip)
+                gradient_norm = torch.nn.utils.clip_grad_norm_(system.parameters(), args.grad_clip)
+                gradient_norm_sum += float(gradient_norm.detach().item())
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -752,6 +862,12 @@ def main():
             if base_qp in train_qp_sums:
                 accumulate_metrics(train_qp_sums[base_qp], out, bs)
                 train_qp_counts[base_qp] += bs
+            band = qp_band_name(base_qp)
+            accumulate_metrics(train_band_sums[band], out, bs)
+            train_band_counts[band] += bs
+            base_qp_histogram[base_qp] += bs
+            for offset in QP_OFFSETS[1:1 + args.p_frames]:
+                effective_qp_histogram[base_qp + offset] += bs
             count += bs
             global_step += 1
             epoch_steps += 1
@@ -766,6 +882,39 @@ def main():
                 break
 
         train_m = reduce_metrics(sums, count, device)
+        train_by_band = {
+            name: reduce_metrics(train_band_sums[name], train_band_counts[name], device)
+            for name in train_band_sums
+        }
+        base_qp_histogram = reduce_histogram(base_qp_histogram, device)
+        effective_qp_histogram = reduce_histogram(effective_qp_histogram, device)
+        cumulative_base_qp_histogram = [
+            old + new for old, new in zip(cumulative_base_qp_histogram, base_qp_histogram)
+        ]
+        cumulative_effective_qp_histogram = [
+            old + new
+            for old, new in zip(cumulative_effective_qp_histogram, effective_qp_histogram)
+        ]
+        band_probabilities = []
+        sampled_total = max(sum(base_qp_histogram), 1)
+        mean_base_qp = sum(qp * n for qp, n in enumerate(base_qp_histogram)) / sampled_total
+        effective_total = max(sum(effective_qp_histogram), 1)
+        mean_effective_qp = (
+            sum(qp * n for qp, n in enumerate(effective_qp_histogram)) / effective_total
+        )
+        mean_lambda = (
+            sum(lambda_for_qp(qp, args) * n for qp, n in enumerate(base_qp_histogram))
+            / sampled_total
+        )
+        if args.qp_sampling == 'three_band':
+            band_probabilities = [
+                {
+                    'range': [low, high],
+                    'expected': probability,
+                    'observed': sum(base_qp_histogram[low:high + 1]) / sampled_total,
+                }
+                for low, high, probability in THREE_BAND_SAMPLING
+            ]
         train_by_qp = {}
         for qp in val_qps:
             train_by_qp[str(qp)] = reduce_metrics(
@@ -779,6 +928,14 @@ def main():
 
         epoch_complete = (epoch_steps == len(train_loader))
         epoch_elapsed = time.time() - epoch_start_time
+        local_rng_state = {
+            'python': random.getstate(),
+            'numpy': np.random.get_state(),
+            'torch_cpu': torch.get_rng_state(),
+            'torch_cuda': torch.cuda.get_rng_state_all(),
+        }
+        rng_states_by_rank = [None] * world if is_main() else None
+        dist.gather_object(local_rng_state, rng_states_by_rank, dst=0)
 
         if is_main():
             improved = val_m['loss'] < best_val - args.early_stopping_min_delta
@@ -802,12 +959,30 @@ def main():
                 'expected_steps_full_epoch': len(train_loader),
                 'optimizer_step': optimizer_step,
                 'optimizer_updates_this_epoch': epoch_optimizer_steps,
+                'gradient_norm_mean': gradient_norm_sum / max(epoch_optimizer_steps, 1),
+                'learning_rates': [group['lr'] for group in optimizer.param_groups],
                 'samples_seen_global_this_epoch': epoch_steps * args.batch_per_gpu * world,
                 'lambda_range': [args.lambda_min, args.lambda_max],
                 'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
-                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_sampling': sampling_config(args),
                 'qp_offsets': list(QP_OFFSETS),
                 'distortion_weights': list(DISTORTION_WEIGHTS),
+                'base_qp_histogram': base_qp_histogram,
+                'effective_qp_histogram': effective_qp_histogram,
+                'cumulative_base_qp_histogram': cumulative_base_qp_histogram,
+                'cumulative_effective_qp_histogram': cumulative_effective_qp_histogram,
+                'lambda_histogram': [
+                    {
+                        'base_qp': qp,
+                        'lambda': lambda_for_qp(qp, args),
+                        'sample_count': base_qp_histogram[qp],
+                    }
+                    for qp in range(args.qp_min, args.qp_max + 1)
+                ],
+                'observed_band_probabilities': band_probabilities,
+                'mean_base_qp': mean_base_qp,
+                'mean_effective_qp': mean_effective_qp,
+                'mean_lambda': mean_lambda,
                 'elapsed_sec': epoch_elapsed,
                 'best_val_loss': best_val,
                 'early_stopping_bad_epochs': bad_epochs,
@@ -816,6 +991,7 @@ def main():
                 'train': train_m,
                 'val': val_m,
                 'train_by_qp': train_by_qp,
+                'train_by_band': train_by_band,
                 'val_by_qp': val_by_qp,
                 'validation_protocol': {
                     'type': 'full_validation_set_per_fixed_qp',
@@ -831,7 +1007,7 @@ def main():
             flat = {
                 'lambda_range': [args.lambda_min, args.lambda_max],
                 'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
-                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_sampling': sampling_config(args),
                 'qp_offsets': list(QP_OFFSETS),
                 'distortion_weights': list(DISTORTION_WEIGHTS),
                 'epoch': epoch,
@@ -915,7 +1091,10 @@ def main():
                 'p_net': core.p_net.state_dict(),
                 'student_front': core.student_front.state_dict(),
                 'optimizer': optimizer.state_dict(),
+                'scheduler': None,
                 'scaler': scaler.state_dict(),
+                'rng_state': rng_states_by_rank[0],
+                'rng_states_by_rank': rng_states_by_rank,
                 'epoch': epoch,
                 'epoch_complete': epoch_complete,
                 'global_step': global_step,
@@ -923,7 +1102,7 @@ def main():
                 'best_val': best_val,
                 'bad_epochs': bad_epochs,
                 'early_stopped': should_stop,
-                'schema_version': 8,
+                'schema_version': 9,
                 'lambda_task': None,
                 'trainable_components': ['dcvc_rt_dmc', 'yolo_cloned_frontend'],
                 'frozen_components': ['dmci', 'yolo_teacher', 'yolo_backend'],
@@ -937,9 +1116,18 @@ def main():
                 'hierarchical_distortion_weights': list(DISTORTION_WEIGHTS),
                 'lambda_range': [args.lambda_min, args.lambda_max],
                 'lambda_mapping': 'lambda(q)=lambda_min*(lambda_max/lambda_min)**((q-qp_min)/(qp_max-qp_min))',
-                'qp_sampling': ['uniform', args.qp_min, args.qp_max],
+                'qp_sampling': sampling_config(args),
+                'sampling_config': sampling_config(args),
                 'qp_offsets': list(QP_OFFSETS),
                 'distortion_weights': list(DISTORTION_WEIGHTS),
+                'base_qp_histogram': base_qp_histogram,
+                'effective_qp_histogram': effective_qp_histogram,
+                'cumulative_base_qp_histogram': cumulative_base_qp_histogram,
+                'cumulative_effective_qp_histogram': cumulative_effective_qp_histogram,
+                'observed_band_probabilities': band_probabilities,
+                'mean_base_qp': mean_base_qp,
+                'mean_effective_qp': mean_effective_qp,
+                'mean_lambda': mean_lambda,
                 'validation_protocol': {
                     'type': 'full_validation_set_per_fixed_qp',
                     'qps': val_qps,
@@ -949,6 +1137,10 @@ def main():
                 'args': vars(args),
             }
             torch.save(obj, out_dir/'last.pth.tar')
+            if epoch_complete and args.save_every and (epoch + 1) % args.save_every == 0:
+                snapshot = checkpoints_dir / f'epoch_{epoch + 1:02d}.pth.tar'
+                torch.save(obj, snapshot)
+                print('Saved epoch snapshot:', snapshot, flush=True)
             if improved:
                 torch.save(obj, out_dir/'best.pth.tar')
                 print('Saved new best:', best_val, flush=True)

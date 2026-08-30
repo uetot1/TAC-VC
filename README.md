@@ -169,3 +169,33 @@ python evaluate_vcm.py --mode codec \
 
 The primary report is `mAP@[0.5:0.95]` versus actual BPP. BD-rate must be
 computed only over the common quality interval without extrapolation.
+
+## L experiment: ultra-low-rate coverage
+
+The L ablation starts clean from the same official DCVC-RT pretrained weights;
+it does not resume a U/S/epoch-14 checkpoint. It keeps the codec and evaluation
+protocol unchanged, lowers only the lambda endpoint to `0.5`, and uses static
+three-band base-QP sampling. This is an experiment, not a claim that low-rate
+coverage improves until actual `BPP@QP0` is below the U reference.
+
+```bash
+torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
+  --vimeo_root /data/vimeo_septuplet \
+  --image_ckpt /weights/cvpr2025_image.pth.tar \
+  --video_ckpt /weights/cvpr2025_video.pth.tar \
+  --yolo_repo /opt/yolov5 --yolo_weights /weights/yolov5s.pt \
+  --output_dir /output/l_clean_three_band_lambda_0_5_64_30epoch \
+  --epochs 30 --early_stopping_patience 0 --save_every 1 \
+  --lambda_min 0.5 --lambda_max 64 \
+  --qp_min 0 --qp_max 63 --qp_sampling three_band \
+  --p_frames 6 --crop_size 256 \
+  --batch_per_gpu 2 --grad_accum 1 \
+  --lr_video 1e-6 --lr_yolo 1e-6 \
+  --max_val_samples 100 --val_qps 0,8,48,63
+```
+
+`three_band` samples `[0,8]`, `[9,32]`, and `[33,63]` with probabilities
+`0.25`, `0.40`, and `0.35`. Rank 0 samples one base QP and broadcasts it to all
+DDP ranks. `sampler_10000_check.json` verifies the distribution before train.
+Every complete epoch is saved under `checkpoints/` with optimizer, AMP scaler,
+RNG state, histograms, lambda metadata, and global/optimizer steps.
