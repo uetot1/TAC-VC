@@ -2,6 +2,7 @@
 .vscode/
 *.bin
 *.png
+!/docs/figures/*.png
 *.so
 build/
 *.tar
