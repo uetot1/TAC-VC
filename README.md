@@ -1,206 +1,82 @@
-# DCVC-RT-VCM: uniform variable-rate training
+# TAC-VC
 
-This repository contains the reproducible code for the latest machine-task-only
-DCVC-RT-VCM experiment. It fine-tunes one variable-rate DCVC-RT video model for
-object detection while keeping the image codec and YOLO task network frozen.
+**Nén video cho ba tác vụ thị giác máy trên cùng một luồng bit.** TAC-VC tinh chỉnh bộ mã hóa liên khung DMC của DCVC-RT. Ở đầu thu, cùng một chuỗi ảnh giải mã phục vụ phát hiện đối tượng, phân đoạn thực thể và theo dõi bằng ByteTrack.
 
-## Current experiment
+| Tác vụ | Đầu ra | Đánh giá |
+| --- | --- | --- |
+| Detection · YOLOv5s | Hộp, lớp, điểm tin cậy | Box AP50 và AP50:95 trên SFU |
+| Instance Segmentation · YOLOv5s-seg | Mặt nạ từng đối tượng | Mask AP50 và AP50:95 trên KITTI-MOTS |
+| Tracking · YOLOv5s + ByteTrack | Hộp và ID qua thời gian | HOTA và IDF1 theo IoU hộp trên KITTI-MOTS |
 
-| Item | Setting |
-|---|---|
-| Training data | Vimeo-90K Septuplet (`sep_trainlist.txt`) |
-| Validation data | held-out `sep_testlist.txt` |
-| Clip | 7 frames: one frozen DMCI I-frame + six DMC P-frames |
-| Crop | random `256x256`, horizontal flip during training |
-| Trainable | DCVC-RT DMC + cloned YOLOv5s frontend layers `0..4` |
-| Frozen | DMCI, YOLO teacher, YOLO backend |
-| Base QP | one uniform integer from `[0,63]` per optimizer batch |
-| DDP QP policy | rank 0 samples, then broadcasts the same base QP to every rank |
-| Frame QP offsets | `[0,8,0,4,0,4,0,4]` |
-| Lambda | `lambda(q) = 64 ** (q / 63)`; range `[1,64]` |
-| Loss | `estimated_BPP + lambda(base_qp) * w_t * feature_MSE` |
-| Feature objective | YOLOv5s layer 4, teacher RGB vs decoded-RGB clone |
-| Optimizer | Adam, DMC LR `1e-6`, cloned frontend LR `1e-6` |
-| Final schedule | 30 epochs, no early stopping, validation every epoch |
-| Distributed setup | 2 GPUs, batch 2/GPU, global batch 4 |
+[Chạy thử](#chạy-thử-trên-cpu) · [Huấn luyện và đánh giá](EXPERIMENTS.md) · [Hàm mất mát](multitask_exp/multitask_system.py) · [ByteTrack](01_code/tracking_bytetrack/byte_adapter.py)
 
-Lambda is computed from the sampled **base QP**. The effective frame QP is used
-only to select the hierarchical DCVC-RT QP bank.
+## Cài đặt
 
-```text
-Vimeo 7-frame clip
-  -> sample base QP q ~ Uniform{0,...,63}; broadcast q to all DDP ranks
-  -> frozen DMCI reconstructs frame 0
-  -> trainable DMC reconstructs frames 1..6 with hierarchical QP offsets
-  -> frozen YOLO teacher extracts original-RGB layer-4 features
-  -> trainable YOLO clone extracts decoded-RGB layer-4 features
-  -> mean[R_t + lambda(q) * w_t * MSE(F_hat_t, F_t)]
-  -> update DMC and cloned YOLO frontend
+Các lệnh dưới đây chạy từ thư mục gốc bằng PowerShell, Python 3.12. Trên Windows, cài MSVC Build Tools với **Desktop development with C++** nếu cần biên dịch `cython-bbox` hoặc bộ mã hóa entropy.
+
+```powershell
+git clone https://github.com/uetot1/TAC-VC.git
+cd TAC-VC
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -U pip wheel "setuptools<81" numpy Cython
+python -m pip install -r requirements.txt
 ```
 
-## Important files
+Để dùng GPU với CUDA 12.1, chạy lệnh sau **trước** khi cài `requirements.txt` trong môi trường mới.
 
-- `train_vcm_final.py`: exact trainer used by the 30-epoch U-final run.
-- `evaluate_vcm.py`: actual-bitstream BPP and YOLO mAP evaluation.
-- `evaluate_hevc.py`: HEVC/x265 anchor evaluation.
-- `compare_codecs_bd_rate.py`: Pareto filtering and BD comparison.
-- `src/`: DCVC-RT codec, entropy coder, transforms, detector and metrics.
-- `tests/`: protocol and bitstream regression checks.
-
-Checkpoints, datasets, bitstreams and result archives are intentionally not
-stored in Git.
-
-## Data and pretrained weights
-
-Expected Vimeo layout:
-
-```text
-vimeo_septuplet/
-|-- sep_trainlist.txt
-|-- sep_testlist.txt
-`-- sequences/00001/0001/im1.png ... im7.png
+```powershell
+python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
 ```
 
-Required pretrained files:
+## Chạy thử trên CPU
 
-```text
-cvpr2025_image.pth.tar
-cvpr2025_video.pth.tar
-yolov5s.pt
+### Kiểm tra mã nguồn ngay sau khi cài
+
+Các lệnh sau dùng dữ liệu tổng hợp, không cần tải checkpoint. Bài kiểm thử đa tác vụ chạy DMCI và DMC với trọng số khởi tạo ngẫu nhiên, dùng mạng đặc trưng nhỏ thay YOLO để kiểm tra lan truyền ngược và trạng thái cố định của đầu chiếu.
+
+```powershell
+python -m unittest discover -s tests
+python -m unittest discover -s 01_code -p test_training_profiles.py
+python 01_code/tracking_bytetrack/byte_adapter.py
+python 01_code/test_video.py score-track --self-check
+python 01_code/test_video.py det --mode selfcheck
 ```
 
-Use the official DCVC-RT CVPR 2025 image/video checkpoints and a local YOLOv5
-v7.0 checkout.
+### Xem ba tác vụ trên ảnh của bạn
 
-## Installation
+Tải hai trọng số chính thức của [YOLOv5 v7.0](https://github.com/ultralytics/yolov5/releases/tag/v7.0). Demo kiểm tra SHA-256 khi nạp. Chỉ sử dụng checkpoint từ nguồn tin cậy.
 
-```bash
-pip install -r requirements.txt
-
-# Required only for actual-bitstream evaluation.
-cd src/cpp
-pip install .
-cd ../..
+```powershell
+New-Item -ItemType Directory -Force weights
+curl.exe -fL https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5s.pt -o weights/yolov5s.pt
+curl.exe -fL https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5s-seg.pt -o weights/yolov5s-seg.pt
 ```
 
-## Two-GPU smoke test
+Đặt các ảnh PNG liên tiếp, cùng kích thước vào `data/frames/`, ví dụ `000000.png`, `000001.png`. Dùng tốc độ khung hình của video nguồn và chọn một thư mục đầu ra mới cho mỗi lần chạy.
 
-```bash
-torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
-  --vimeo_root /data/vimeo_septuplet \
-  --image_ckpt /weights/cvpr2025_image.pth.tar \
-  --video_ckpt /weights/cvpr2025_video.pth.tar \
-  --yolo_repo /opt/yolov5 \
-  --yolo_weights /weights/yolov5s.pt \
-  --output_dir /tmp/dcvc_rt_vcm_smoke \
-  --epochs 1 --max_train_samples 16 --max_steps 2
+```powershell
+python demo.py --frames data/frames --fps 10 --limit 8 --out outputs/demo
 ```
 
-## Final 30-epoch training
+Mở **`outputs/demo/ket_qua_ba_tac_vu.png`** để xem ảnh đầu vào, hộp, mặt nạ và quỹ đạo. Tệp `inference/tracks.jsonl` lưu kết quả từng khung. Demo minh họa hai lớp người và ô tô, dùng lại các hộp YOLOv5s của nhánh theo dõi với ngưỡng hiển thị 0,25. Demo nhận PNG có sẵn và không thực hiện nén hay đo AP. Để chạy trọn quy trình từ video nguồn, xem [hướng dẫn thí nghiệm](EXPERIMENTS.md).
 
-```bash
-torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
-  --vimeo_root /data/vimeo_septuplet \
-  --image_ckpt /weights/cvpr2025_image.pth.tar \
-  --video_ckpt /weights/cvpr2025_video.pth.tar \
-  --yolo_repo /opt/yolov5 \
-  --yolo_weights /weights/yolov5s.pt \
-  --output_dir /output/u_final_uniform_lambda_1_64_30epoch \
-  --epochs 30 \
-  --lambda_min 1 --lambda_max 64 \
-  --qp_min 0 --qp_max 63 \
-  --p_frames 6 --crop_size 256 \
-  --batch_per_gpu 2 --grad_accum 1 \
-  --lr_video 1e-6 --lr_yolo 1e-6 \
-  --early_stopping_patience 0 \
-  --max_val_samples 100 \
-  --val_qps 0,21,42,63
-```
+## Mã nguồn chính
 
-Every epoch runs the complete 100-sample validation subset independently at
-each of the four fixed QPs (400 sequence evaluations). Per-QP `R`, feature
-distortion, `lambda*wD`, and `lambda*wD/R` are saved in `qp_diagnostics.csv`.
+| Đường dẫn | Vai trò |
+| --- | --- |
+| [01_code](01_code) | Điểm vào CLI huấn luyện, đánh giá và tính BD-rate |
+| [dcvc_rt/src](dcvc_rt/src) | DMCI cho I-frame, DMC cho P-frame, bộ đệm tham chiếu và mã hóa entropy |
+| [svc_machine](svc_machine) | Khởi tạo theo đặc trưng phát hiện |
+| [multitask_exp](multitask_exp) | Dữ liệu, hàm mất mát, huấn luyện đa tác vụ và đánh giá mặt nạ |
+| [01_code/tracking_bytetrack](01_code/tracking_bytetrack) | Suy luận ByteTrack, chấm hộp bằng TrackEval và đo tốc độ codec |
+| [evaluate_vcm.py](evaluate_vcm.py) | Mã hóa, giải mã bitstream thật và tính Box AP |
+| [tests](tests) | Kiểm tra codec, giao thức và gradient của hàm mất mát |
 
-Optional Comet logging:
+Trong bước tinh chỉnh cuối, hệ số cho phát hiện, phân đoạn và theo dõi lần lượt là **0,4 / 0,4 / 0,2** sau quy đổi thang đo. Đầu chiếu H64 và nhãn ID tạo tín hiệu học theo thời gian. Khi suy luận, ByteTrack chỉ nhận hộp, điểm tin cậy và lớp từ YOLOv5s. Nhãn chuẩn được đọc riêng ở bước chấm điểm.
 
-```bash
-pip install comet_ml
-export COMET_API_KEY=...
-# Add: --comet 1 --comet_project dcvc-rt-vcm-uniform-1-64-30epoch
-```
+## Phạm vi và nguồn tham chiếu
 
-Resume only from a complete-epoch `last.pth.tar` produced by the same setup:
+Repo chứa mã nguồn, cấu hình mẫu và kiểm thử. Dữ liệu, checkpoint đã huấn luyện, kết quả, tài liệu khóa luận và tệp biên dịch nằm ngoài Git. [Hướng dẫn thí nghiệm](EXPERIMENTS.md) mô tả cách tạo checkpoint TAC-VC từ các trọng số nền.
 
-```bash
-torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
-  ...same arguments... \
-  --resume /output/u_final_uniform_lambda_1_64_30epoch/last.pth.tar
-```
-
-## Outputs and checkpoint selection
-
-The trainer writes `last.pth.tar`, proxy `best.pth.tar`, `history.jsonl`,
-`history.csv`, per-epoch JSON metrics and per-epoch loss/BPP/feature-MSE plots.
-
-`best.pth.tar` is selected by fixed-protocol validation loss. It is a
-**proxy-best checkpoint**, not proof of the best rate-mAP point. Final model
-selection must use a held-out annotated VCM validation set, actual bitstreams,
-the same YOLO evaluator and a fixed QP grid. Do not select an epoch on the
-SFU-HW Class-D final test set.
-
-## Actual-bitstream evaluation
-
-```bash
-python evaluate_vcm.py --mode codec \
-  --data-dir /data/vcm_eval \
-  --dataset-manifest /data/vcm_eval/manifest.json \
-  --image-ckpt /weights/cvpr2025_image.pth.tar \
-  --video-ckpt /output/u_final_uniform_lambda_1_64_30epoch/best.pth.tar \
-  --qps 0 12 24 36 48 63 \
-  --reset-interval 32 --minimum-sequence-frames 65 \
-  --force-zero-thres 0.12 --codec-precision fp16 \
-  --yolov5-repo /opt/yolov5 --yolov5-weights /weights/yolov5s.pt \
-  --detector-size 640 --confidence-threshold 0.001 \
-  --nms-iou-threshold 0.6 --max-detections 300 \
-  --method-name proposed_u_final_uniform_1_64 \
-  --output-dir /output/proposed_u_final \
-  --bitstream-dir /output/bitstreams
-```
-
-The primary report is `mAP@[0.5:0.95]` versus actual BPP. BD-rate must be
-computed only over the common quality interval without extrapolation.
-
-## Controlled lambda-calibration pilot
-
-The fixed-QP diagnostic at the U proxy-best Epoch 14 measured validation
-`(lambda*wD)/R` ratios `0.618, 0.606, 0.719, 1.010` at QPs
-`0, 21, 42, 63`. Rate therefore does not dominate the loss under the stated
-`<0.1` criterion. The former clean `0.5-64` L run is deferred.
-
-The next controlled pilot changes only the lambda endpoints. First-order
-calibration toward endpoint ratios `0.5` and `2.0` gives approximately
-`0.81-126.7`, rounded to `0.8-128`. Fine-tune from the U Epoch-14 proxy-best
-for eight epochs; keep uniform sampling, optimizer, learning rates, data,
-batch size, architecture, GOP, and validation protocol unchanged.
-
-```bash
-torchrun --standalone --nproc_per_node=2 train_vcm_final.py \
-  --vimeo_root /data/vimeo_septuplet \
-  --image_ckpt /weights/cvpr2025_image.pth.tar \
-  --video_ckpt /weights/cvpr2025_video.pth.tar \
-  --yolo_repo /opt/yolov5 --yolo_weights /weights/yolov5s.pt \
-  --output_dir /output/a_pilot_u14_lambda_0_8_128_8epoch \
-  --model_ckpt /weights/u_proxy_best_epoch14.pth.tar \
-  --epochs 8 --early_stopping_patience 0 --save_every 1 \
-  --lambda_min 0.8 --lambda_max 128 \
-  --qp_min 0 --qp_max 63 --qp_sampling uniform \
-  --p_frames 6 --crop_size 256 \
-  --batch_per_gpu 2 --grad_accum 1 \
-  --lr_video 1e-6 --lr_yolo 1e-6 \
-  --max_val_samples 100 --val_qps 0,21,42,63
-```
-
-This is an endpoint-expansion pilot, not evidence that the original lambda
-scale was wrong. Keep it only if dense actual-bitstream RD-mAP validation shows
-a wider Pareto span without worse BD performance. Do not add entropy learning-
-rate splitting or stratified sampling until this isolated change is measured.
+Các thành phần kế thừa giữ thông tin nguồn và giấy phép tương ứng. Xem [DCVC-RT](dcvc_rt/UPSTREAM.md), [YOLOv5 v7.0](https://github.com/ultralytics/yolov5/tree/v7.0) ([GPL-3.0 cho phần YOLO trong models và utils](models/LICENSE)), [ByteTrack](01_code/tracking_bytetrack/BYTETRACK_PIN.json), [TrackEval](01_code/tracking_bytetrack/TRACKEVAL_PIN.json), [VNVC](VNVC/LICENSE), [ryg_rans](third_party/ryg_rans/PIN.json) và [SVC Base](legacy_svc_base/README.md).

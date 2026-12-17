@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.utils.vcm_bitstream import VCMSequenceReader, VCMSequenceWriter
+from dcvc_rt.src.utils.vcm_bitstream import VCMSequenceReader, VCMSequenceWriter
 
 
 class AllFrameContainerTests(unittest.TestCase):

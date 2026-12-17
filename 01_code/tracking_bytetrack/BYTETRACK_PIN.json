@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/FoundationVision/ByteTrack",
+  "commit": "d1bf0191adff59bc8fcfeaa0b33d3d1642552a99",
+  "files": {
+    "yolox/tracker/byte_tracker.py": "cb018650764db2c7d7d70c8c92fa900fc4fe62518419520b168b281bc71f30d5",
+    "yolox/tracker/matching.py": "2f32f709c92fa199b22c22b18162249ccde7033a4648485ae4e82a698294f1fc",
+    "yolox/tracker/basetrack.py": "305131ea660c3c535a1db101085317d981ab57b9db34a9055225385622c2be40",
+    "yolox/tracker/kalman_filter.py": "dc88e3b7c75131616e76ff6e5381239d618c8c07c81692002597416cbc24dce5",
+    "LICENSE": "d55e22251df27e2011d431efdd7478e03771db5f5d81dcca45f59072fa0844e8"
+  }
+}

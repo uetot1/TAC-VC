@@ -1,0 +1,18 @@
+{
+  "data_dir": "data/vcm_eval",
+  "dataset_manifest": "data/vcm_eval/manifest.json",
+  "anchor_results": "outputs/evaluation/hevc/hevc_x265_ldp_rgb444_10bit_results.json",
+  "selection_metric": "map5095",
+  "qps": [0, 21, 42, 63],
+  "reset_interval": 64,
+  "force_zero_thres": 0.12,
+  "codec_precision": "fp16",
+  "yolov5_weights": "./yolov5s.pt",
+  "detector_size": 640,
+  "confidence_threshold": 0.001,
+  "nms_iou_threshold": 0.6,
+  "max_detections": 300,
+  "cuda_index": 0,
+  "rate": "actual_bpp",
+  "keep_bitstreams": false
+}

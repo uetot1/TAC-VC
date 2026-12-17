@@ -1,5 +1,7 @@
 """Evaluate an HEVC x265 anchor with actual bitrate and object-detection mAP.
 
+Ported from uetot1/DCVC-RT commit 6cb7bcf6b30c3c51f712fc14541302740c603a3c.
+
 This script is evaluation-only. It does not import or modify the VCM training
 loop. For each requested QP it performs:
 
@@ -21,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,19 +31,19 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from src.models.yolov5_extractor import load_yolov5
-from src.utils.detection_map import DetectionMAP
-from src.utils.evaluation_protocol import (
+from dcvc_rt.src.models.yolov5_extractor import load_yolov5
+from dcvc_rt.src.utils.detection_map import DetectionMAP
+from dcvc_rt.src.utils.evaluation_protocol import (
     ALL_FRAMES_PROTOCOL,
     dataset_summary,
     detector_config,
     evaluation_id,
 )
-from src.utils.vcm_eval_dataset import AnnotatedVideoDataset, VideoSequence
+from dcvc_rt.src.utils.vcm_eval_dataset import AnnotatedVideoDataset, VideoSequence
 
 
 MIN_RATE_POINT_COUNT = 4
-PROGRESS_SCHEMA_VERSION = 1
+PROGRESS_SCHEMA_VERSION = 2
 PROTOCOL = ALL_FRAMES_PROTOCOL
 
 
@@ -344,6 +347,8 @@ def evaluate_reconstructions(
     protocol_key: str,
     progress_label: str,
     detector_batch_size: int,
+    sequence_evaluator: DetectionMAP | None = None,
+    task_timing: dict | None = None,
 ) -> int:
     first_frame = 0 if protocol_key == "all-frames" else 1
     image_id = first_image_id
@@ -368,10 +373,14 @@ def evaluate_reconstructions(
             # AutoShape accepts a list of RGB arrays and performs independent
             # letterboxing/NMS per image. Batch inference changes throughput,
             # not the evaluated frames, labels, or codec rate.
-            batch_detections = detector(
-                [as_yolo_image(reconstructed_frames[index]) for index in batch_indices],
-                size=detector_size,
-            ).xyxy
+            images = [as_yolo_image(reconstructed_frames[index]) for index in batch_indices]
+            if task_timing is not None:
+                torch.cuda.synchronize()
+                started = time.perf_counter()
+            batch_detections = detector(images, size=detector_size).xyxy
+            if task_timing is not None:
+                torch.cuda.synchronize()
+                task_timing["task_seconds"] += time.perf_counter() - started
             if len(batch_detections) != len(batch_indices):
                 raise RuntimeError(
                     f"YOLO returned {len(batch_detections)} outputs for "
@@ -403,6 +412,15 @@ def evaluate_reconstructions(
                     target_boxes=target_boxes,
                     target_classes=target_classes,
                 )
+                if sequence_evaluator is not None:
+                    sequence_evaluator.add(
+                        image_id=image_id,
+                        predicted_boxes=detections[:, :4],
+                        predicted_scores=detections[:, 4],
+                        predicted_classes=detections[:, 5].long(),
+                        target_boxes=target_boxes,
+                        target_classes=target_classes,
+                    )
                 image_id += 1
             frame_progress.update(len(batch_indices))
     return image_id
@@ -584,6 +602,7 @@ def evaluate_hevc(args: argparse.Namespace) -> None:
             desc=f"{args.method_name}: x265 QP {qp}",
         )
         for sequence in progress:
+            sequence_evaluator = DetectionMAP()
             with tempfile.TemporaryDirectory(
                 prefix=f"hevc_{safe_name(sequence.name)}_",
                 dir=work_parent,
@@ -660,6 +679,7 @@ def evaluate_hevc(args: argparse.Namespace) -> None:
                     "all-frames",
                     f"{args.method_name}: QP {qp} YOLO {sequence.name}",
                     args.detector_batch_size,
+                    sequence_evaluator,
                 )
                 if args.save_reconstructions:
                     destination = (
@@ -692,6 +712,7 @@ def evaluate_hevc(args: argparse.Namespace) -> None:
                         "width": sequence.width,
                         "height": sequence.height,
                         "coded_frames": coded_frames,
+                        **sequence_evaluator.compute(),
                     }
                 )
                 completed_names.add(sequence.name)

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+01_code/tracking_bytetrack/ByteTrack/** -text
+01_code/tracking_bytetrack/TrackEval/** -text
+third_party/ryg_rans/** -text
+VNVC/** -text

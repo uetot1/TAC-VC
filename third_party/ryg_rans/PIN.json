@@ -1,0 +1,17 @@
+{
+  "repository": "https://github.com/rygorous/ryg_rans",
+  "commit": "c9d162d996fd600315af9ae8eb89d832576cb32d",
+  "license": "CC0-1.0; original LICENSE and source notices retained",
+  "files": {
+    "rans64.h": {
+      "url": "https://raw.githubusercontent.com/rygorous/ryg_rans/c9d162d996fd600315af9ae8eb89d832576cb32d/rans64.h",
+      "sha256": "aef84257cf7a467e7ef134beddf743a750e218b7231f23c1a02ca1ea00683717",
+      "bytes": 10469
+    },
+    "LICENSE": {
+      "url": "https://raw.githubusercontent.com/rygorous/ryg_rans/c9d162d996fd600315af9ae8eb89d832576cb32d/LICENSE",
+      "sha256": "9e1bc872f9f32b860104f4332d0490c0d6f4d5404d26482eedec067fc9b19f15",
+      "bytes": 260
+    }
+  }
+}

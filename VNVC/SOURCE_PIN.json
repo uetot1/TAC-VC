@@ -1,0 +1,21 @@
+{
+  "VNVC/LICENSE": "e925c8134513602f53c67d86a1fa60a01449c2d3eb160c979c118ce8803cfc3f",
+  "VNVC/src/cpp/ops/ops.cpp": "5ba019d7c447162edd9d0ca9d152e121a61d18bee2c20cdd256a01192bc2c852",
+  "VNVC/src/cpp/rans/rans_interface.cpp": "775aa84b25ce85dfb9ee6510f9a98566b8744c3a73a7850ffbf6789909d3e5e5",
+  "VNVC/src/cpp/rans/rans_interface.hpp": "d93f97f37ba4acab483c4b27b634c3deecd8cf107b5a55d185cb6162b9d5672c",
+  "VNVC/src/entropy_models/entropy_models.py": "c936803d15c543fd0754a3d309cb161c5b36520a2d672f3962dc4b20c9e1ecc8",
+  "VNVC/src/entropy_models/video_entropy_models.py": "08f89debe352f370bf61ad4038f8256a8f161dd704336c275d3d8222d06d8daa",
+  "VNVC/src/layers/gdn.py": "6cecb799d1d71761df825dca63d4680ad91b4c8722ef7476e1c8a4466048b5d3",
+  "VNVC/src/layers/layers.py": "e30765d4778ab4e56537baada1ac90051d7f0bd416e1e4e95eff10866775c456",
+  "VNVC/src/models/priors.py": "67788369eb8eca1db80819934d1166248efe983b97423415e39272e51968c5bb",
+  "VNVC/src/models/utils.py": "caeaea7568bb84769b4d2a5e1670ab377ba8d2a542b54ad75483465f2fd720c2",
+  "VNVC/src/models/video_net.py": "a4d2949e7dee9f914cd19cb5f25d4666b20f9d60e6daeaeed819152726ed8435",
+  "VNVC/src/models/video_net_dmc.py": "cee6654d6f946069911a7797f8de5c4d2e553eb6d632fb32e9bf1eef0bfc4e2e",
+  "VNVC/src/ops/bound_ops.py": "6f4ed9173c065a3a4bc0297d4960089836ffe333abe773555425ba5e9a1e0ffd",
+  "VNVC/src/ops/parametrizers.py": "3e591b67345b14b5dc8ce916c28fccea65b0d3b9e84d0dc00c5a3702dbffa080",
+  "VNVC/src/utils/stream_helper.py": "a7bb6dff785951d0fc98a5405c303265460d212cf70c7f642f3c18fddac24fa6",
+  "third_party/ryg_rans/LICENSE": "9e1bc872f9f32b860104f4332d0490c0d6f4d5404d26482eedec067fc9b19f15",
+  "third_party/ryg_rans/PIN.json": "542277edc4df0d78ab6abe950f802d389d9e348e456803ca9f3c73d5ae858804",
+  "third_party/ryg_rans/rans64.h": "aef84257cf7a467e7ef134beddf743a750e218b7231f23c1a02ca1ea00683717",
+  "vnvc_entropy.py": "9c008751215b088887ce711c546fb558059d67e616accc7b3ffed77e523500ab"
+}

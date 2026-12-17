@@ -251,7 +251,7 @@ def curve_arrays(
     rate_key: str,
     metric: str,
 ) -> tuple[np.ndarray, np.ndarray]:
-    from src.utils.bd_rate import pareto_front
+    from dcvc_rt.src.utils.bd_rate import pareto_front
 
     rates = np.asarray(
         [point[rate_key] for point in result["points"]],
@@ -270,7 +270,7 @@ def compare_pair(
     rate_key: str,
     metric: str,
 ) -> dict[str, Any]:
-    from src.utils.bd_rate import compute_bd_metric, compute_bd_rate
+    from dcvc_rt.src.utils.bd_rate import compute_bd_metric, compute_bd_rate
 
     anchor_rate, anchor_quality = curve_arrays(anchor, rate_key, metric)
     candidate_rate, candidate_quality = curve_arrays(candidate, rate_key, metric)
